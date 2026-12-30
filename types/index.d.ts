@@ -26,8 +26,8 @@ export type Mark = {
   doing?: string
 }
 
-/** A copy of a file, or of all files, kept by a command: what was failing then, and what was written since, with when. */
-export type Save = { from: string; failing: string[]; failedAt: number; edits: string[]; times?: number[] }
+/** A copy of a file, or of all files, kept by a command: what was failing then, when its code was last changed, and what was written since, with when. */
+export type Save = { from: string; failing: string[]; failedAt: number; changedAt?: number; edits: string[]; times?: number[] }
 
 export type Board = {
   tasks: Step[]
@@ -41,6 +41,8 @@ export type Board = {
   passes: { command: string; at: number; isPast?: boolean }[]
   /** Checks still running in the background, by task id, with when they started. */
   running?: Record<string, { command: string; at: number }>
+  /** When the code of now was last changed; undefined while it is as the session found it. */
+  changedAt?: number
   /** The last commit ("HEAD"), the stash, and copies of files, by path. */
   saves?: Record<string, Save>
   /** The last checks that failed, with when. */

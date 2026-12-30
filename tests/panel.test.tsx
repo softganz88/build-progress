@@ -1904,6 +1904,18 @@ describe('a command counts in its own order', () => {
       ["sed -i 's/1/2/' src/b.ts; npm test > o.txt; echo \"test=$?\"; git checkout -- src/b.ts; npm run lint > o.txt; echo \"lint=$?\"; git checkout -- src/a.ts", 'test=1\nlint=1'],
       ['npm test', '3 passed'],
     ], ['npm run lint', '0 errors']],
+    ['it may come from code that was committed without that check', 'unchecked', [
+      ["sed -i 's/1/2/' src/c.ts", ''],
+      ['git commit -qam x', ''],
+      ["sed -i 's/1/2/' src/a.ts", ''],
+      ['npm run lint | tail -1', '2 errors'],
+      ['git reset -q --hard', ''],
+      ['npm test', '3 passed'],
+    ], ['npm run lint', '0 errors']],
+    ['it may come from such code, and one command does it all', 'unchecked', [
+      ["sed -i 's/1/2/' src/c.ts; git commit -qam x; sed -i 's/1/2/' src/a.ts; npm run lint | tail -1; git checkout -- src/a.ts", '2 errors'],
+      ['npm test', '3 passed'],
+    ], ['npm run lint', '0 errors']],
     ['another check failed on the change that the command puts back', 'failed', [
       ['npm run lint | tail -1', '2 errors'],
       ["sed -i 's/1/2/' src/c.ts; npm run lint | tail -1", '0 errors'],
@@ -1927,6 +1939,21 @@ describe('a command counts in its own order', () => {
       expect(await after($, on, [...commands, its])).toBe('done')
     })
   }
+  const COMMITTED: [string, [string, string][]][] = [
+    ['before the commit', [["sed -i 's/1/2/' src/c.ts; npm run lint | tail -1; git commit -qam x", '0 errors']]],
+    ['after the commit', [["sed -i 's/1/2/' src/c.ts; git commit -qam x", ''], ['npm run lint', '0 errors']]],
+    ['after an earlier try was put back', [
+      ["sed -i 's/1/2/' src/c.ts; git commit -qam x", ''],
+      ["sed -i 's/1/2/' src/b.ts; npm run lint | tail -1", '2 errors'],
+      ['git checkout -- .', ''],
+      ['npm run lint', '0 errors'],
+    ]],
+  ]
+  for (const [when, commands] of COMMITTED)
+    test(`a failure is over once its change is put back, if its check passed on the committed code ${when}`, async ($, on) => {
+      const tried: [string, string][] = [["sed -i 's/1/2/' src/a.ts; npm run lint | tail -1", '2 errors'], ['git reset -q --hard', ''], ['npm test', '3 passed']]
+      expect(await after($, on, [...commands, ...tried])).toBe('done')
+    })
   test('a comment after a check does not make it another check', async ($, on) => {
     const [, , commands] = MAY_BE_BACK[0]!
     expect(await after($, on, [...commands, ['npm test # 6', '3 passed']])).toBe('done')

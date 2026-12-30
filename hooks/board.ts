@@ -185,7 +185,7 @@ const withSaves = (board: Board, change: (save: Save) => Save): Board => {
 
 /** Files were written: the code is no longer as it was in the copies. */
 export const withWrites = (board: Board, files: string[], now: number): Board =>
-  files.length === 0 ? board : withSaves(board, save => {
+  files.length === 0 ? board : withSaves({ ...board, changedAt: now }, save => {
     const then = save.edits.length > 0 ? save : { ...save, failing: board.failing, failedAt: board.failedAt }
     // When an older edit was made may not be known: then it counts as made now.
     const times = save.times ?? save.edits.map(() => now)
@@ -207,6 +207,12 @@ const failingWith = (board: Board, checks: string[], rest: Save, then: number): 
     return passedAt <= last || (board.failed ?? []).some(isLater)
   })
 }
+
+/** Which of these checks were not seen to pass on the code of this save, though it was changed before: that code may be why they failed. */
+const notPassedOn = (board: Board, { changedAt }: Save, checks: string[], then: number): string[] =>
+  changedAt === undefined
+    ? []
+    : checks.filter(check => !board.passes.some(p => !p.isPast && p.at > changedAt && p.at < then && p.command.split('; ').some(passed => covers(passed, check))))
 
 /**
  * Files were copied, put back or deleted. Once every change since a copy is undone, what fails is again
@@ -234,6 +240,7 @@ export const withMoves = (board: Board, moves: Move[], now: number): Board =>
         ...undone,
         failing,
         failedAt,
+        ...(isUndone && { changedAt: save.changedAt }),
         // What passed since then did so on code that is gone; so did what failed, where the code is as it was.
         passes: b.passes.map(pass => (pass.at < then ? pass : { ...pass, isPast: true })),
         ...((isUndone || still) && { failed: b.failed?.filter(failed => failed.at < then) }),
@@ -243,7 +250,10 @@ export const withMoves = (board: Board, moves: Move[], now: number): Board =>
       const sureAt = save.times?.[save.edits.findIndex(edit => !edit.startsWith('maybe:'))] ?? now
       const failed = sureAt > then ? (b.failed ?? []).filter(({ at }) => at >= then).map(({ command }) => command) : []
       const doubtful = isUndone && rest ? failingWith(b, failed, rest, sureAt) : rest && failingWith(b, save.failing, rest, then)
-      const known = withDoubt(back, doubtful ?? save.failing, now)
+      const failedSince = (b.failed ?? []).filter(({ at }) => at >= then).map(({ command }) => command)
+      // Code may be committed without a check.
+      const committed = isUndone && (isDeleted || from === 'HEAD') ? notPassedOn(b, save, failedSince, then) : []
+      const known = withDoubt(back, [...new Set([...(doubtful ?? save.failing), ...committed])], now)
       // Without a new file, such as a test made for one try, the code is no other than it was checked with.
       return isDeleted ? known : withOpen(known, now)
     }
@@ -254,7 +264,7 @@ export const withMoves = (board: Board, moves: Move[], now: number): Board =>
       return save && isOf ? withDoubt({ ...written, saves: { ...written.saves, [from]: save } }, isAny ? save.failing : [], now) : written
     }
     const { [to]: _, ...saves } = b.saves ?? {}
-    const kept = { ...b, saves: { ...saves, [to]: { from, failing: b.failing, failedAt: b.failedAt, edits: [], times: [] } } }
+    const kept = { ...b, saves: { ...saves, [to]: { from, failing: b.failing, failedAt: b.failedAt, changedAt: b.changedAt, edits: [], times: [] } } }
     return gone === undefined ? kept : withWrites(kept, [gone], now)
   }, board)
 
