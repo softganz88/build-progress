@@ -208,8 +208,8 @@ const failingWith = (board: Board, checks: string[], rest: Save, then: number): 
   })
 }
 
-/** Which of these checks were not seen to pass on the code of this save, though it was changed before: that code may be why they failed. */
-const notPassedOn = (board: Board, { changedAt }: Save, checks: string[], then: number): string[] =>
+/** Which of these checks were not seen to pass on the code that was changed at `changedAt`, before `then`: that code may be why they failed. */
+const notPassedOn = (board: Board, changedAt: number | undefined, checks: string[], then = Infinity): string[] =>
   changedAt === undefined
     ? []
     : checks.filter(check => !board.passes.some(p => !p.isPast && p.at > changedAt && p.at < then && p.command.split('; ').some(passed => covers(passed, check))))
@@ -240,7 +240,8 @@ export const withMoves = (board: Board, moves: Move[], now: number): Board =>
         ...undone,
         failing,
         failedAt,
-        ...(isUndone && { changedAt: save.changedAt }),
+        // The code is as old as the last of the changes that are left.
+        ...(rest?.times && { changedAt: isUndone ? save.changedAt : Math.max(...rest.times) }),
         // What passed since then did so on code that is gone; so did what failed, where the code is as it was.
         passes: b.passes.map(pass => (pass.at < then ? pass : { ...pass, isPast: true })),
         ...((isUndone || still) && { failed: b.failed?.filter(failed => failed.at < then) }),
@@ -249,23 +250,29 @@ export const withMoves = (board: Board, moves: Move[], now: number): Board =>
       // A file put back at first may not have changed: what failed before it surely did, failed on this code.
       const sureAt = save.times?.[save.edits.findIndex(edit => !edit.startsWith('maybe:'))] ?? now
       const failed = sureAt > then ? (b.failed ?? []).filter(({ at }) => at >= then).map(({ command }) => command) : []
-      const doubtful = isUndone && rest ? failingWith(b, failed, rest, sureAt) : rest && failingWith(b, save.failing, rest, then)
+      // What failed on just the changes that are left did so on the code of now.
+      const failedOn = (b.failed ?? []).filter(({ at }) => at < then && at > Math.max(...(rest?.times ?? []))).map(({ command }) => command)
+      const doubtful = isUndone && rest ? failingWith(b, failed, rest, sureAt) : rest && failingWith(b, [...new Set([...save.failing, ...failedOn])], rest, then)
       const failedSince = (b.failed ?? []).filter(({ at }) => at >= then).map(({ command }) => command)
-      // Code may be committed without a check.
-      const committed = isUndone && (isDeleted || from === 'HEAD') ? notPassedOn(b, save, failedSince, then) : []
-      const known = withDoubt(back, [...new Set([...(doubtful ?? save.failing), ...committed])], now)
+      // Code may be committed or copied without a check.
+      const unseen = isUndone ? notPassedOn(b, save.changedAt, failedSince, then) : []
+      const known = withDoubt(back, [...new Set([...(doubtful ?? save.failing), ...unseen])], now)
       // Without a new file, such as a test made for one try, the code is no other than it was checked with.
       return isDeleted ? known : withOpen(known, now)
     }
     if (!isKept) {
       const written = withWrites(isNotes(to) || /(^|\/)docs\/.*\.(png|jpe?g|gif|webp)$/.test(to) ? b : withOpen(b, now), [save && isOf ? `maybe:${to}` : to], now)
       // Put back though no change is known, the file is as in this copy now, but it may differ from the others.
-      const isAny = save?.edits.some(edit => /^(maybe:)?\*?$/.test(edit))
+      const isAny = save?.edits.some(edit => /^((maybe:)?\*?|stash)$/.test(edit))
       return save && isOf ? withDoubt({ ...written, saves: { ...written.saves, [from]: save } }, isAny ? save.failing : [], now) : written
     }
     const { [to]: _, ...saves } = b.saves ?? {}
     const kept = { ...b, saves: { ...saves, [to]: { from, failing: b.failing, failedAt: b.failedAt, changedAt: b.changedAt, edits: [], times: [] } } }
-    return gone === undefined ? kept : withWrites(kept, [gone], now)
+    const without = gone === undefined ? kept : withWrites(kept, [gone], now)
+    const head = b.saves?.HEAD
+    // A stash leaves the last commit and the new files: other code than was checked, unless it is as the session found it.
+    const isOther = to === 'stash' && head && (head.changedAt !== undefined || head.edits.some(edit => /^(new|made):/.test(edit)))
+    return isOther ? withOpen(withDoubt(without, head.failing, now), now) : without
   }, board)
 
 /** What a command did and showed, in its order. */
@@ -290,7 +297,9 @@ export const withActs = (board: Board, acts: Act[], failedTests: number, now: nu
       const failing = b.failing.filter(isStill)
       if (!prior || failing.length === b.failing.length) return b
       const { failedAt, failures } = prior.board
-      return { ...b, failing, ...(failing.length === 0 ? { failedAt: 0, failures: 0, failedTests: 0 } : failing.every(check => prior.board.failing.includes(check)) && { failedAt, failures }) }
+      const back = { ...b, failing, ...(failing.length === 0 ? { failedAt: 0, failures: 0, failedTests: 0 } : failing.every(check => prior.board.failing.includes(check)) && { failedAt, failures }) }
+      // What the command found may be why they failed.
+      return withDoubt(back, notPassedOn(board, board.changedAt, b.failing.filter(check => !failing.includes(check))), at)
     }
     if (act.verdict === 'failed') priors.set(act.checked, { board: b, at })
     return (

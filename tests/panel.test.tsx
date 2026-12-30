@@ -1916,6 +1916,38 @@ describe('a command counts in its own order', () => {
       ["sed -i 's/1/2/' src/c.ts; git commit -qam x; sed -i 's/1/2/' src/a.ts; npm run lint | tail -1; git checkout -- src/a.ts", '2 errors'],
       ['npm test', '3 passed'],
     ], ['npm run lint', '0 errors']],
+    ['it may come from a new file that stays when the command puts its change back', 'unchecked', [
+      ['echo 1 > src/p.ts', ''],
+      ["sed -i 's/1/2/' src/b.ts; npm test | tail -1; git checkout -- src/b.ts", '1 failed'],
+      ['npm run lint', '0 errors'],
+    ]],
+    ['it may come from an earlier change that stays when the command puts its own back from a copy', 'unchecked', [
+      ['cp src/b.ts /tmp/s/b.bak', ''],
+      ["sed -i 's/1/2/' src/a.ts", ''],
+      ["sed -i 's/1/2/' src/b.ts; npm test; cp /tmp/s/b.bak src/b.ts", '1 failed'],
+      ['npm run lint', '0 errors'],
+    ]],
+    ['it may come from a new file that stays when a later change is put back from a copy', 'unchecked', [
+      ['echo 1 > src/p.ts', ''],
+      ['cp src/b.ts /tmp/s/b.bak', ''],
+      ["sed -i 's/1/2/' src/b.ts", ''],
+      ['npm test | tail -1; cp /tmp/s/b.bak src/b.ts', '1 failed'],
+      ['npm run lint', '0 errors'],
+    ]],
+    ['a copy of the code it failed on comes back after a stash', 'unchecked', [
+      ["sed -i 's/1/2/' src/b.ts", ''],
+      ['cp src/b.ts /tmp/s/b.bak', ''],
+      ['npm test | tail -1; git stash -q; npm test', '1 failed\n3 passed'],
+      ['cp /tmp/s/b.bak src/b.ts', ''],
+      ['npm run lint', '0 errors'],
+    ]],
+    ['one file is put back to the commit that it failed on, with the same other change', 'unchecked', [
+      ["sed -i 's/1/2/' src/a.ts; git commit -qam x", ''],
+      ["sed -i 's/1/2/' src/c.ts; npm test", '1 failed'],
+      ["sed -i 's/2/3/' src/a.ts", ''],
+      ['npm test; git checkout -- src/a.ts', '3 passed'],
+      ['npm run lint', '0 errors'],
+    ]],
     ['another check failed on the change that the command puts back', 'failed', [
       ['npm run lint | tail -1', '2 errors'],
       ["sed -i 's/1/2/' src/c.ts; npm run lint | tail -1", '0 errors'],
@@ -1953,6 +1985,25 @@ describe('a command counts in its own order', () => {
     test(`a failure is over once its change is put back, if its check passed on the committed code ${when}`, async ($, on) => {
       const tried: [string, string][] = [["sed -i 's/1/2/' src/a.ts; npm run lint | tail -1", '2 errors'], ['git reset -q --hard', ''], ['npm test', '3 passed']]
       expect(await after($, on, [...commands, ...tried])).toBe('done')
+    })
+  test('a change tried and put back in one command, twice, leaves a step whose check had passed before', async ($, on) => {
+    const tried = "sed -i 's/1/2/' src/b.ts; npm test | tail -1; git checkout -- src/b.ts"
+    expect(await after($, on, [["sed -i 's/1/2/' src/a.ts; npm test | tail -1", '3 passed'], [tried, '1 failed'], [tried, '1 failed'], ['npm run lint', '0 errors']])).toBe('done')
+  })
+  const STASHED: [string, string, [string, string][]][] = [
+    ['unchecked', 'on code that was committed without a check', [["sed -i 's/1/2/' src/a.ts; git commit -qam x", ''], ["sed -i 's/1/2/' src/a.ts; npm test | tail -1", '3 passed'], ['git stash -q', '']]],
+    ['unchecked', 'with a new file left that no check saw alone', [["echo 1 > src/p.ts; sed -i 's/1/2/' src/a.ts; npm test | tail -1; git stash -q", '3 passed']]],
+    ['unchecked', 'on a commit that failed, whatever else passes', [
+      ["sed -i 's/1/2/' src/a.ts; npm test | tail -1; git commit -qam x", '1 failed'],
+      ["sed -i 's/1/2/' src/a.ts; npm test | tail -1", '3 passed'],
+      ['git stash -q', ''],
+      ['npm run lint', '0 errors'],
+    ]],
+    ['done', 'on the code as the session found it', [["sed -i 's/1/2/' src/a.ts; npm test | tail -1; git stash -q", '3 passed']]],
+  ]
+  for (const [shown, where, commands] of STASHED)
+    test(`a stash leaves the step ${shown} ${where}`, async ($, on) => {
+      expect(await after($, on, commands)).toBe(shown)
     })
   test('a comment after a check does not make it another check', async ($, on) => {
     const [, , commands] = MAY_BE_BACK[0]!
