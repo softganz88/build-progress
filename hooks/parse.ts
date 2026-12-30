@@ -1,5 +1,5 @@
 import type { Claim, Step } from '../types'
-import { isCheckCommand } from './checks'
+import { checksNamed, isCheckCommand } from './checks'
 
 const SKIPPED = /out of scope|backlog|deferred|later|known issues|non-goals/i
 const STEP_COLUMN = /^(slice|milestone|feature|step|task|work|work item|item|phase|stage)$/i
@@ -16,8 +16,19 @@ const plain = (text: string) =>
 const titled = (text: string) =>
   plain(text).replace(/^[a-z]+\d+[\w-]*\s+[—–:]\s+(?=\S)/, '')
 
-const commandsIn = (text: string) =>
-  [...text.matchAll(/`([^`]+)`/g)].map(m => m[1] ?? '').filter(isCheckCommand)
+/** The checks named in backticks. One that is not known as a check counts where a command is expected: first, or after another. */
+const commandsIn = (text: string): string[] => {
+  let [isExpected, end] = [true, 0]
+  return [...text.matchAll(/`([^`]+)`/g)].flatMap(m => {
+    const [quoted, command = ''] = m
+    isExpected &&= /^[\s,;&+]*((and|then|run)\b[\s,]*)*$/i.test(text.slice(end, m.index))
+    end = m.index + quoted.length
+    return isExpected ? checksNamed(command) : isCheckCommand(command) ? command : []
+  })
+}
+
+/** A step up to the end of its check, and the "blocked: reason" behind that; what a command quotes is not looked at. */
+const BLOCKED_LATE = /^((?:`[^`]*`|[^`])*?\bchecks?:(?:`[^`]*`|[^`])*?)(?:\)[\s—–;,.:(-]*(?=blocked\b)|\s+[—–-]+\s*(?=blocked:))(.*)$/i
 
 type Read = { claim: Claim; isProven?: boolean }
 
@@ -107,7 +118,7 @@ export const parseProgress = (text: string): { isLog: boolean; steps: Step[] } =
         claim: status.claim,
         isProven: status.isProven || (status.claim === 'done' && isYes) || undefined,
         isUnproven: (verified !== '' && !isYes) || undefined,
-        checks: commandsIn(cell(columns.check)),
+        checks: commandsIn(cell(columns.check).replaceAll('\\|', '|')),
         note: status.claim === 'blocked' ? plain(cell(columns.note)) || undefined : undefined,
       })
       continue
@@ -117,17 +128,18 @@ export const parseProgress = (text: string): { isLog: boolean; steps: Step[] } =
     // Nested boxes are details of their step, not steps.
     const box = /^ ?(?:[-*+]|\d+[.)])\s+\[(.)\]\s+(.+)$/.exec(line)
     if (box) {
-      const body = box[2] ?? ''
+      const late = BLOCKED_LATE.exec(box[2] ?? '')
+      const body = late?.[1] ?? box[2] ?? ''
       const check = /[—–(;,.\s]*\bchecks?:\s*(.+?)\)?\s*$/i.exec(body)
       const rest = check ? body.slice(0, check.index) : body
-      const blocked = /[—–(;,.:\s-]*\bblocked\b[\s:—–(-]*(.*?)\)?\s*$/i.exec(rest)
+      const blocked = /[—–(;,.:\s-]*\bblocked\b[\s:—–(-]*(.*?)\)?\s*$/i.exec(late?.[2] ?? rest)
       const mark = (box[1] ?? ' ').toLowerCase()
       const claim: Claim =
         mark === 'x' || mark === '✓' ? 'done'
         : mark === '!' || blocked ? 'blocked'
         : /[~/>*.]/.test(mark) ? 'current'
         : 'todo'
-      const lead = blocked && claim === 'blocked' ? rest.slice(0, blocked.index) : rest
+      const lead = blocked && !late && claim === 'blocked' ? rest.slice(0, blocked.index) : rest
       const reason = blocked && claim === 'blocked' ? plain(blocked[1] ?? '') : ''
       add(steps, {
         title: titled(lead) || reason,

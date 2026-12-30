@@ -63,6 +63,27 @@ describe('parsing', () => {
     expect(steps[2]?.checks).toEqual(['pnpm test'])
   })
 
+  test('a step can be blocked before or after its check', () => {
+    const read = (line: string) => parseProgress(line).steps.map(s => [s.title, s.claim, s.note ?? '', s.checks])[0]
+    const blocked = ['C', 'blocked', 'no key', ['npm test']]
+    expect(read('- [~] C — blocked: no key (check: `npm test`)')).toEqual(blocked)
+    expect(read('- [~] C (check: `npm test`) — blocked: no key')).toEqual(blocked)
+    expect(read('- [ ] C (check: `npm test`) - blocked: no key')).toEqual(blocked)
+    expect(read('- [ ] C (check: `npm test`) (blocked: no key)')).toEqual(blocked)
+    expect(read('- [ ] C (check: `npm test` — blocked: no key)')).toEqual(blocked)
+    expect(read('- [ ] C — check: `npm test` — blocked: no key')).toEqual(blocked)
+    expect(read('- [!] C (check: `npm test`) — blocked: no key')).toEqual(blocked)
+    expect(read('- [ ] C (check: `npm test`) — blocked')).toEqual(['C', 'blocked', '', ['npm test']])
+  })
+
+  test('but not once it is done, or when only its check speaks of it', () => {
+    const read = (line: string) => parseProgress(line).steps.map(s => [s.title, s.claim, s.note ?? '', s.checks])[0]
+    expect(read('- [x] C (check: `npm test`) — blocked: no key')).toEqual(['C', 'done', '', ['npm test']])
+    expect(read('- [ ] C (check: `grep -c "(a) - blocked: b" log.txt`)')).toEqual(['C', 'todo', '', ['grep -c "(a) - blocked: b" log.txt']])
+    expect(read('- [ ] C (check: a private address is blocked)')).toEqual(['C', 'todo', '', []])
+    expect(read('- [~] C (check: `npm test`) — no longer blocked')).toEqual(['C', 'current', '', ['npm test']])
+  })
+
   test('tables: a step and a status column; acceptance tables are left out', () => {
     const { steps } = parseProgress(
       '## Slices\n| # | Slice | Status | Verified in app |\n|---|---|---|---|\n| 1 | Shell | done | yes |\n| 2 | Data | done | no |\n| 3 | List | in progress | |\n\n## AC\n| AC | Status |\n|---|---|\n| 1.1 | pass |\n',
@@ -1216,5 +1237,167 @@ describe('results as real sessions printed them', () => {
     expect(covers('cargo test foo', 'cargo build')).toBe(false)
     expect(covers('cargo build', 'cargo test')).toBe(false)
     expect(covers('npm test', 'npm run build')).toBe(false)
+  })
+})
+
+describe('the progress file is read before each tool call', () => {
+  const [now, next] = ['- [~] One (check: `npm test`)\n- [ ] Two (check: `npm run lint`)\n', '- [x] One (check: `npm test`)\n- [~] Two (check: `npm run lint`)\n\n']
+  const starts = async ($: any, on: On) => {
+    const files: Record<string, string> = { 'WORK.md': now }
+    const { clock, answers } = engine(on, files)
+    answers['npm test'] = { text: '3 passed' }
+    await $.session.start(START)
+    const ui = await $.ui.mount({ ...pane(), surface: 'desktop' })
+    await clock.advance(1100)
+    await call($, 'Write', { file_path: '/p/one.ts' })
+    await clock.advance(100)
+    const ends = async () => {
+      await clock.advance(2100)
+      const icons = (await ui.findAll({ type: 'Svg' })).slice(2).map((s: any) => String(s.props.alt))
+      await ui.unmount()
+      return icons
+    }
+    return { files, clock, answers, ends }
+  }
+
+  test('so a file written right after a step was marked done belongs to the next step', async ($, on) => {
+    const { files, clock, ends } = await starts($, on)
+    await call($, 'Bash', { command: 'npm test' })
+    await clock.advance(100)
+    files['WORK.md'] = next
+    await call($, 'Edit', { file_path: '/p/WORK.md' })
+    await clock.advance(100)
+    await call($, 'Write', { file_path: '/p/two.ts' })
+    expect(await ends()).toEqual(['done', 'current'])
+  })
+
+  test('and so does a check that fails right after it', async ($, on) => {
+    const { files, clock, answers, ends } = await starts($, on)
+    answers['npm run lint'] = { text: 'Exit code 1\n2 errors', isError: true }
+    await call($, 'Bash', { command: 'npm test' })
+    await clock.advance(100)
+    files['WORK.md'] = next
+    await call($, 'Edit', { file_path: '/p/WORK.md' })
+    await clock.advance(100)
+    await call($, 'Bash', { command: 'npm run lint' })
+    expect(await ends()).toEqual(['done', 'failed'])
+  })
+
+  test('but a file written by the command that marks the step done is still one of that step', async ($, on) => {
+    const { files, clock, answers, ends } = await starts($, on)
+    const command = "echo 'x' > one.ts && sed -i 's/~/x/' WORK.md"
+    Object.defineProperty(answers, command, {
+      get: () => {
+        files['WORK.md'] = next
+        return { text: '' }
+      },
+    })
+    await call($, 'Bash', { command: 'npm test' })
+    await clock.advance(100)
+    await call($, 'Bash', { command })
+    expect(await ends()).toEqual(['unchecked', 'current'])
+  })
+})
+
+describe('a command that is a check only because a step names it', () => {
+  const NODE = `node -e "if (!require('fs').readFileSync('README.md', 'utf8').includes('--json')) process.exit(1)"`
+  const bad = { text: 'Exit code 1', isError: true } as const
+  type Did = [command: string, said?: { text: string; isError?: true; result?: object }]
+  /** How a step shows that wrote a file, ran these commands and was then marked done. */
+  const shown = async ($: any, on: On, check: string, did: Did[], file = 'README.md') => {
+    const files: Record<string, string> = { 'WORK.md': `- [~] One (check: ${check})\n- [ ] Two\n` }
+    const { clock, answers } = engine(on, files)
+    await $.session.start(START)
+    const ui = await $.ui.mount({ ...pane(), surface: 'desktop' })
+    await clock.advance(1100)
+    await call($, 'Write', { file_path: `/p/${file}` })
+    for (const [command, said] of did) {
+      if (said) answers[command] = said
+      await clock.advance(100)
+      await call($, 'Bash', { command })
+    }
+    files['WORK.md'] = `- [x] One (check: ${check})\n- [ ] Two\n\n`
+    await clock.advance(2100)
+    const icon = (await ui.findAll({ type: 'Svg' })).slice(2).map((s: any) => String(s.props.alt))[0]
+    await ui.unmount()
+    return icon
+  }
+  const named = `\`${NODE}\``
+
+  test('failed: no tick, also when the step changed only notes', async ($, on) => {
+    expect(await shown($, on, named, [[NODE, bad]])).toBe('failed')
+  })
+  test('failed, as the exit code it printed says', async ($, on) => {
+    expect(await shown($, on, named, [[`${NODE}; echo "exit=$?"`, { text: 'exit=1' }]])).toBe('failed')
+  })
+  test('failed, and a check of another kind does not mend it', async ($, on) => {
+    expect(await shown($, on, named, [[NODE, bad], ['npm test', { text: '3 passed' }]])).toBe('failed')
+  })
+  test('failed and then passed', async ($, on) => {
+    expect(await shown($, on, named, [[NODE, bad], [`${NODE} && echo ok`, { text: 'ok' }]])).toBe('done')
+  })
+  test('passed: the step is done at once', async ($, on) => {
+    expect(await shown($, on, named, [[NODE]], 'package.json')).toBe('done')
+  })
+  test('passed, as the exit code it printed says', async ($, on) => {
+    expect(await shown($, on, named, [[`cd /p && ${NODE}; echo "exit=$?"`, { text: 'exit=0' }]], 'package.json')).toBe('done')
+  })
+  test('still running in the background shows nothing', async ($, on) => {
+    expect(await shown($, on, named, [[NODE, { text: '', result: { backgroundTaskId: 'b1' } }]])).toBe('unchecked')
+  })
+  test('in the background counts once it has ended', async ($, on) => {
+    const files = { 'WORK.md': `- [~] One (check: ${named})\n- [ ] Two\n` }
+    const { clock, answers } = engine(on, files)
+    answers[NODE] = MOVED
+    await $.session.start(START)
+    const ui = await $.ui.mount({ ...pane(), surface: 'desktop' })
+    await clock.advance(1100)
+    await call($, 'Bash', { command: NODE })
+    files['WORK.md'] = `- [x] One (check: ${named})\n- [ ] Two\n\n`
+    await clock.advance(2100)
+    const icon = async () => (await ui.findAll({ type: 'Svg' })).slice(2).map((s: any) => String(s.props.alt))[0]
+    expect(await icon()).toBe('unchecked')
+    await ended($, 'b1', 'failed with exit code 1')
+    expect(await icon()).toBe('failed')
+    await ui.unmount()
+  })
+  test('never ran: another check that passes says nothing about it', async ($, on) => {
+    expect(await shown($, on, named, [['npm test', { text: '3 passed' }]], 'package.json')).toBe('unchecked')
+  })
+  test('never ran: it was only searched for, printed or written down', async ($, on) => {
+    const cite = `grep -n ${JSON.stringify(NODE)} WORK.md`
+    expect(await shown($, on, '`./tally add 2`', [["echo 'then; ./tally add 2'"], ['grep -n "./tally add 2" WORK.md'], ['cat > NOTES.md <<E\n./tally add 2\nE'], [cite]])).toBe('unchecked')
+  })
+  test('is not one with more to its name', async ($, on) => {
+    expect(await shown($, on, '`node cli.js a`', [['node cli.js a.txt'], ['node cli.js a --quiet']])).toBe('unchecked')
+  })
+  test('with a pipe is run as a whole', async ($, on) => {
+    const pipe = 'node cli.js --json a.txt | node -e "JSON.parse(1)"'
+    expect(await shown($, on, `\`${pipe}\``, [[`chmod +x cli.js && ${pipe}; echo "exit=$?"; node cli.js a.txt`, { text: 'exit=0\n{"lines":2}' }]], 'cli.js')).toBe('done')
+  })
+  test('whose result is hidden shows nothing', async ($, on) => {
+    expect(await shown($, on, named, [[`${NODE} | tail -3`]])).toBe('unchecked')
+  })
+  test('beside a build needs to pass as well', async ($, on) => {
+    expect(await shown($, on, '`npm run build && node dist/cli.js --version`', [['npm run build']], 'cli.ts')).toBe('unchecked')
+  })
+  test('beside a build, both passed', async ($, on) => {
+    const both = 'npm run build && node dist/cli.js --version'
+    expect(await shown($, on, `\`${both}\``, [[both]], 'cli.ts')).toBe('done')
+  })
+
+  test('is one only where the plan names a command', () => {
+    const checksOf = (check: string) => parseProgress(`- [ ] One (check: ${check})\n`).steps[0]?.checks
+    expect(checksOf('`node a.js` and `test -f b.txt`')).toEqual(['node a.js', 'test -f b.txt'])
+    expect(checksOf('run `./smoke`')).toEqual(['./smoke'])
+    expect(checksOf('`cd app && node a.js`')).toEqual(['node a.js'])
+    expect(checksOf('`README.md` exists')).toEqual([])
+    expect(checksOf('`countText(text)` works')).toEqual([])
+    expect(checksOf('the list shows `two items`')).toEqual([])
+    expect(checksOf('`node a.js` prints `two items`')).toEqual(['node a.js'])
+    expect(checksOf('`npm test`, which prints `all good`')).toEqual(['npm test'])
+    expect(checksOf('the app opens with `npm run dev`')).toEqual([])
+    const table = parseProgress('| Step | Status | Check |\n|---|---|---|\n| One | done | `node a.js \\| node b.js` |\n')
+    expect(table.steps[0]?.checks).toEqual(['node a.js | node b.js'])
   })
 })

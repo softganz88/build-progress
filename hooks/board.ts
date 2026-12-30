@@ -1,5 +1,5 @@
 import type { Board, Claim, Mark, Save, Step } from '../types'
-import { checksIn, covers } from './checks'
+import { checksIn, covers, withNamed } from './checks'
 import type { Move, Verdict } from './checks'
 
 export const EMPTY: Board = {
@@ -48,7 +48,7 @@ const isChecked = (board: Board, step: Step, mark: Mark): boolean => {
   if (board.failedAt > 0 && board.failedAt >= began) return false
   const since = Math.max(mark.openAt ?? 0, board.looseAt >= began ? board.looseAt : 0)
   if (step.checks.length > 0) {
-    return step.checks.every(check => board.passes.some(p => p.at > since && same(p.command, checksIn(check).join('; '))))
+    return step.checks.every(check => board.passes.some(p => p.at > since && same(p.command, checksIn(withNamed(check, [check])).join('; '))))
   }
   return since === 0 || board.passes.some(p => p.at > since)
 }

@@ -39,6 +39,34 @@ export const checksIn = (command: string): string[] =>
 
 export const isCheckCommand = (command: string): boolean => checksIn(command).length > 0
 
+const COMMAND = /^(!\s+)?(\w+=\S*\s+)*(\[\s|\.{1,2}\/\S|[~a-z/][\w./~-]*\s+\S)/
+/** What only prepares a check. */
+const SETS_UP = /^((cd|export|set|echo|mkdir|sleep|true|touch|cp|mv|rm)\b[^|]*|\w+=\S*)$/
+
+/** The checks in a command that a plan names: itself if it runs a known one, and each other command in it, such as `node -e "…"`. */
+export const checksNamed = (command: string): string[] => [
+  ...(isCheckCommand(command) ? [command] : []),
+  ...bare(command)
+    .split(/&&|[;\n]/)
+    .map(part => part.trim())
+    .filter(part => COMMAND.test(part) && !SETS_UP.test(part) && !isCheckCommand(part)),
+]
+
+/** The name of a check that is one only because a step names it: a script's, so it stands only for itself. */
+const nameOf = (check: string): string => `named/${check.replace(/\W/g, c => `_${c.charCodeAt(0)}_`)}_check_.sh`
+
+/** The command with such checks under their names, where it runs one as it is written in the plan. */
+export const withNamed = (command: string, checks: string[]): string => {
+  const own = checks.filter(check => !isCheckCommand(check)).sort((a, b) => b.length - a.length)
+  const text = bare(command)
+  const named = own.reduce((all, check) => {
+    const words = check.split(/\s+/).map(word => word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('\\s+')
+    const run = new RegExp(`((?:^|[;&|\\n({])\\s*(?:(?:env|time|timeout\\s+\\S+|\\w+=\\S*)\\s+)*)${words}(?=\\s*(?:$|[;&|\\n)]|\\d?>))`, 'g')
+    return all.replace(run, (_, lead: string) => lead + nameOf(check))
+  }, text)
+  return named === text ? command : named
+}
+
 /** Checks of one kind stand in for each other, if one tool runs them; a script file stands only for itself. */
 const kindOf = (runner: string): string =>
   /\.(sh|py|m?js|ts)$/.test(runner) ? runner

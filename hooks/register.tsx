@@ -8,6 +8,7 @@ import {
   isLogShown,
   rowsOf,
   settle,
+  stepsOf,
   tasksAfter,
   withDoing,
   withEnded,
@@ -22,7 +23,7 @@ import {
   withWrites,
 } from './board'
 import type { Row, Shown } from './board'
-import { endOf, failedTests, filesWritten, formatsIn, isCheckCommand, movesIn, scriptWrites, verdictOf, verdictOfEnded, writesFiles } from './checks'
+import { endOf, failedTests, filesWritten, formatsIn, isCheckCommand, movesIn, scriptWrites, verdictOf, verdictOfEnded, withNamed, writesFiles } from './checks'
 import { bigNumber, cellTrack, icon, track } from './draw'
 import { parseProgress } from './parse'
 import { sampleBoard } from './sample'
@@ -195,6 +196,8 @@ export const register: Register = on => {
 
   on('tool.call', async ($, e, next) => {
     const args = e as unknown as Record<string, unknown>
+    // The plan as it is now, not when it was last looked at: a step marked done a moment ago has ended.
+    await readFiles($).catch(() => undefined)
     const doing = args.agentId === undefined ? doingOf(e.tool, args) : ''
     if (doing !== '') {
       // The step's clock starts with its first command, not once that has ended.
@@ -222,9 +225,10 @@ export const register: Register = on => {
 
     await change($, before => {
       let b = before
-      const isCheck = isCheckCommand(command)
-      const verdict = isCheck ? verdictOf(command, ran) : 'unknown'
-      const moves = isError && !isCheck ? null : movesIn(command, root, cwd, verdict === 'failed')
+      const checked = withNamed(command, stepsOf(b).flatMap(step => step.checks))
+      const isCheck = isCheckCommand(checked)
+      const verdict = isCheck ? verdictOf(checked, ran) : 'unknown'
+      const moves = isError && !isCheck ? null : movesIn(checked, root, cwd, verdict === 'failed')
       if (moves) b = withMoves(b, moves.before, now)
       if (isEdit) {
         const isNew = (ran.result as { type?: string } | undefined)?.type === 'create'
@@ -234,11 +238,11 @@ export const register: Register = on => {
       if (formats.length > 0) b = withMended(b, formats)
       // One command can write and then check: the check counts after the write.
       if (isCheck) {
-        if (verdict === 'passed') b = withPass(b, command, now + 1)
-        else if (verdict === 'failed') b = withFailure(b, command, failedTests(ran.text ?? ''), now + 1)
+        if (verdict === 'passed') b = withPass(b, checked, now + 1)
+        else if (verdict === 'failed') b = withFailure(b, checked, failedTests(ran.text ?? ''), now + 1)
         else b = withOpen(b, now)
         const id = (ran.result as { backgroundTaskId?: string } | undefined)?.backgroundTaskId
-        if (id !== undefined) b = withRunning(b, id, command, now + 1)
+        if (id !== undefined) b = withRunning(b, id, checked, now + 1)
       }
       if (moves) b = withMoves(b, moves.after, now + 1)
       const isMain = args.agentId === undefined
