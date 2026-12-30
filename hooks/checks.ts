@@ -10,6 +10,8 @@ const RUNNERS = [
   /^(ctest|cmake\s+--build|(\.\/)?gradlew?\s+.*(test|check|build)|mvn\s+.*(test|verify|package)|dotnet\s+(test|build)|shellcheck)\b/,
   /^claude\s+plugin\s+(test|validate)\b/,
   /^((ba|z)?sh|python3?|node)?\s*[\w./~${}-]*(test|check|verify|gate)[\w-]*\.(sh|py|m?js|ts)\b/,
+  // Only by the exact name: a variant, such as smoke-undo.sh, is often made for one try.
+  /^((ba|z)?sh|python3?(\s+-[A-Za-z]+)*|node)?\s*([\w./~${}-]*\/)?(smoke|e2e|accept|acceptance)\.(sh|py|m?js|ts)\b/,
   // In a tests folder a plainer name will do, such as tests/gui/run.sh. One that is given a script only runs that.
   /^((ba|z)?sh|python3?(\s+-[A-Za-z]+)*|node)?\s*([\w./~${}-]*\/)?(tests?|e2e)\/([\w.-]+\/)*((run|smoke|e2e|scenarios?|acceptance)(?![a-z])|[\w-]*(test|check))[\w-]*\.(sh|py|m?js|ts)\b(?!.*\s\S+\.(sh|py|m?js|ts)\b)/,
 ]
@@ -83,7 +85,7 @@ export const covers = (passed: string, failed: string): boolean => {
 }
 
 /** Fewer passed than there are, or a count in capitals: "13/20 passed", "11 of 13 parts passed", "40 PASS, 1 FAIL". */
-const FAILED_PART = /\b(\d+) ?(?:\/|of) ?(?!\1\b)\d+ (?:\w+ )?passed\b|\b\d+ PASS\W+[1-9]\d* FAIL\b/
+const FAILED_PART = /\b(\d+) ?(?:\/|of) ?(?!\1\b)\d+ (?:(?:\w+ )?passed|PASS)\b|\b\d+ PASS\W+[1-9]\d* FAIL\b/
 
 /** A count after its word: "failures=2", "passed 460 failed 3". */
 const FAILED_LABEL = /\b(?:failed|failures?)[=:][ \t]*([1-9]\d*)|\bpass(?:ed)?[ \t]+\d+\W+fail(?:ed|ures)?[ \t]+([1-9]\d*)/
@@ -94,18 +96,23 @@ const FAILED_LABEL = /\b(?:failed|failures?)[=:][ \t]*([1-9]\d*)|\bpass(?:ed)?[ 
 export const looksFailed = (output: string): boolean =>
   FAILED_LABEL.test(output) ||
   FAILED_PART.test(output) ||
-  /(?<!=|\bpass(ed)?[ \t]+)\b[1-9]\d*[ \t]+((tests?|checks?)[ \t]+)?(failed|failing|failures?|errors?)\b(?![ \t]*\[\])|^\s*(FAIL|FAILED)\b|^error(\[\w+\])?:|test result: FAILED|error TS\d+|ELIFECYCLE|npm ERR!|^not ok\b|^\w+: FAIL\b|^\W*fail [1-9]\d*\s*$|^\s*[1-9]\d* fail$|^\(fail\)|\bexit(ed)?( code| status)?[:= ]+[1-9]\d*\b(?!;[ \t]*\})/m.test(output)
+  /(?<!=|\bpass(ed)?[ \t]+)\b[1-9]\d*[ \t]+((tests?|checks?)[ \t]+)?(failed|failing|failures?|errors?)\b(?![ \t]*\[\])|^\s*(FAIL|FAILED)\b|^error(\[\w+\])?:|test result: FAILED|error TS\d+|ELIFECYCLE|npm ERR!|^not ok\b|^\w+: FAIL\b|^[A-Z]+ FAIL(?! 0\b)( [\w-]+)?( \(.*\))?$|^\W*fail [1-9]\d*\s*$|^\s*[1-9]\d* fail$|^\(fail\)|\bexit(ed)?( code| status)?[:= ]+[1-9]\d*\b(?!;[ \t]*\})/m.test(output)
+
+/** Output without its colour codes, which would stick to the numbers. */
+const plain = (text = ''): string => text.replace(/\x1b\[[\d;]*m/g, '')
 
 /** How many tests a check's output says failed; 0 when it does not say. */
-export const failedTests = (output: string): number => {
+export const failedTests = (text: string): number => {
+  const output = plain(text)
   const said =
     FAILED_LABEL.exec(output) ?? /\b(\d+)\s+(?:tests?\s+)?(?:failed|failing)\b/i.exec(output) ?? /^\W*fail\s+(\d+)\s*$/m.exec(output)
   return Number(said?.[1] ?? said?.[2] ?? 0)
 }
 
 const looksPassed = (output: string): boolean =>
-  /\b([1-9]\d*) ?(?:\/|of) ?\1 (?:\w+ )?passed\b|\b[1-9]\d* PASS\W+0 FAIL\b|^(?:[\w-]+: )?all (?:tests|checks) passed\b/im.test(output) ||
-  /\b0\s+(tests?\s+)?(failed|failing|failures?|errors?)\b|\bfail(ed|ures)?:?\s+0\b|\b[1-9]\d*\s+(tests?\s+)?(passed|passing)\b|test result: ok|^ok\b|^OK\b|^\w+: PASS\b|^\w+ PASS$/m.test(output)
+  /\b([1-9]\d*) ?(?:\/|of) ?\1 (?:(?:\w+ )?passed|PASS)\b|\b[1-9]\d* (?:PASS\W+0 FAIL|pass\s+0 fail)\b/.test(output) ||
+  /^(?:[\w-]+: )?all (?:tests|checks) passed\b/im.test(output) ||
+  /\b0\s+(tests?\s+)?(failed|failing|failures?|errors?)\b|\bfail(ed|ures)?:?\s+0\b|\b[1-9]\d*\s+(tests?\s+)?(passed|passing)\b|test result: ok|^ok\b|^OK\b|^\w+: PASS\b|^\w+ PASS$|^[A-Z]+ PASS [\w-]+$/m.test(output)
 
 /** The command's parts, with the separators between them. */
 const partsOf = (command: string): string[] => bare(command).split(/(&&|\|\||[;\n|])/)
@@ -163,7 +170,7 @@ export type Verdict = 'passed' | 'failed' | 'unknown'
 
 /** What a check's run shows. Unknown is never a pass: it did not run, has not ended, or its result is hidden. */
 export const verdictOf = (command: string, ran: { text?: string; isError?: true; result?: unknown }): Verdict => {
-  const output = ran.text ?? ''
+  const output = plain(ran.text)
   // An error without an exit code is a refused or stopped call, not a failed check.
   if (ran.isError && !/^\s*Exit code \d/.test(output)) return 'unknown'
   if (/\bnothing (was checked|to compare against)\b/.test(output)) return 'unknown'

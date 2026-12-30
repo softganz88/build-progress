@@ -616,6 +616,62 @@ describe('test scripts in a tests folder are checks', () => {
   })
 })
 
+describe('test scripts outside a tests folder are checks', () => {
+  test('by their exact name', () => {
+    for (const command of [
+      'scripts/smoke.sh',
+      './tools/smoke.sh target/release/app',
+      'DISPLAY=:97 timeout 60 bash smoke.sh',
+      'python3 -I scripts/e2e.py target/release/app data.db',
+      'node e2e.mjs',
+      'bash harness/accept.sh f05-login',
+      '"$P/scripts/acceptance.py"',
+    ])
+      expect([command, isCheckCommand(command)]).toEqual([command, true])
+  })
+  test('but not what runs the app, measures it, or is a variant made for one try', () => {
+    for (const command of [
+      'scripts/run.sh',
+      './scenario1.sh',
+      'scripts/bench.sh',
+      'tools/smoke-undo.sh',
+      '$S/old-smoke.sh',
+      'python3 edit_smoke.py',
+      'python3 -I tools/approve.py',
+      'scripts/accept-cookies.sh',
+      'bash -n tools/smoke.sh',
+      'cp tools/smoke.sh /tmp/x/smoke.sh',
+    ])
+      expect([command, isCheckCommand(command)]).toEqual([command, false])
+  })
+  test('what they print', () => {
+    const says = (text: string) => verdictOf('scripts/smoke.sh 2>&1 | tail -4', { text })
+    for (const text of ['smoke: PASS', 'ACCEPT PASS f05-login', '36/36 PASS'])
+      expect([text, says(text)]).toEqual([text, 'passed'])
+    for (const text of ['smoke: FAIL: no window', 'ACCEPT FAIL f05-login (log: /p/a.log)', 'SMOKE FAIL (log: /p/s.log)', "34/36 PASS; failing: ['A23']"])
+      expect([text, says(text)]).toEqual([text, 'failed'])
+    // The last ones: a line in the notes, and a failure shown on purpose before the check itself.
+    for (const text of ['smoke: ok: the window opens', 'log PASS nothing yet', 'docs/A.md:12:- `npm test`: 58/58 pass.', 'RESULT FAIL walls: 15 dead stops', 'TOTAL FAIL 0'])
+      expect([text, says(text)]).toEqual([text, 'unknown'])
+  })
+  test('in colour too', () => {
+    const says = (text: string) => verdictOf('npm test 2>&1 | tail -4', { text })
+    const FAILS_3 = '\x1b[2m      Tests \x1b[22m \x1b[1m\x1b[31m3 failed\x1b[39m\x1b[22m | \x1b[1m\x1b[32m69 passed\x1b[39m\x1b[22m'
+    expect([says(FAILS_3), failedTests(FAILS_3)]).toEqual(['failed', 3])
+    expect(says('\x1b[2m      Tests \x1b[22m \x1b[1m\x1b[32m72 passed\x1b[39m\x1b[22m')).toBe('passed')
+  })
+  test('one that passes completes the step', async ($, on) => {
+    const SMOKE = 'scripts/smoke.sh 2>&1 | tail -4'
+    const calls = [...RUN, START_1, EDIT, bash(SMOKE), DONE_1]
+    expect((await played($, on, calls, { [SMOKE]: { text: 'smoke: PASS' } })).icons).toEqual(['done', 'todo'])
+  })
+  test('one that fails does not', async ($, on) => {
+    const SMOKE = 'scripts/smoke.sh 2>&1 | tail -4'
+    const calls = [...RUN, START_1, EDIT, bash(SMOKE), DONE_1]
+    expect((await played($, on, calls, { [SMOKE]: { text: 'SMOKE FAIL (log: /p/s.log)' } })).icons).toEqual(['failed', 'todo'])
+  })
+})
+
 const py = (script: string, args = '') => `python3 -${args} <<'E'\n${script}\nE`
 
 describe('code changed by an inline Python script needs a check again', () => {
