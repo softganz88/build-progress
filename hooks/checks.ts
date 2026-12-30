@@ -13,7 +13,7 @@ const RUNNERS = [
   // Only by the exact name: a variant, such as smoke-undo.sh, is often made for one try.
   /^((ba|z)?sh|python3?(\s+-[A-Za-z]+)*|node)?\s*([\w./~${}-]*\/)?(smoke|e2e|accept|acceptance)\.(sh|py|m?js|ts)\b/,
   // In a tests folder a plainer name will do, such as tests/gui/run.sh. One that is given a script only runs that.
-  /^((ba|z)?sh|python3?(\s+-[A-Za-z]+)*|node)?\s*([\w./~${}-]*\/)?(tests?|e2e)\/([\w.-]+\/)*((run|smoke|e2e|scenarios?|acceptance)(?![a-z])|[\w-]*(test|check))[\w-]*\.(sh|py|m?js|ts)\b(?!.*\s\S+\.(sh|py|m?js|ts)\b)/,
+  /^((ba|z)?sh|python3?(\s+-[A-Za-z]+)*|node)?\s*([\w./~${}-]*\/)?(tests?|e2e)\/([\w.-]+\/)*((run|smoke|e2e|scenarios?|acceptance|dry[-_]?run)(?![a-z])|[\w-]*(test|check))[\w-]*\.(sh|py|m?js|ts)\b(?!.*\s\S+\.(sh|py|m?js|ts)\b)/,
 ]
 
 /** The command without what it only quotes: heredoc bodies, and separators inside quotes. */
@@ -85,7 +85,7 @@ export const covers = (passed: string, failed: string): boolean => {
 }
 
 /** Fewer passed than there are, or a count in capitals: "13/20 passed", "11 of 13 parts passed", "40 PASS, 1 FAIL". */
-const FAILED_PART = /\b(\d+) ?(?:\/|of) ?(?!\1\b)\d+ (?:(?:\w+ )?passed|PASS)\b|\b\d+ PASS\W+[1-9]\d* FAIL\b/
+const FAILED_PART = /\b(\d+) ?(?:\/|of) ?(?!\1\b)\d+ (?:(?:\w+ )?passed|PASS)\b|\b\d+ PASS\W+[1-9]\d* FAIL\b|^[1-9]\d* FAILED$/m
 
 /** A count after its word: "failures=2", "passed 460 failed 3". */
 const FAILED_LABEL = /\b(?:failed|failures?)[=:][ \t]*([1-9]\d*)|\bpass(?:ed)?[ \t]+\d+\W+fail(?:ed|ures)?[ \t]+([1-9]\d*)/
@@ -180,6 +180,8 @@ export const verdictOf = (command: string, ran: { text?: string; isError?: true;
   if (ran.isError && !(isHidden && endsHarmlessly(command))) return 'failed'
   const exits = printedExits(command, output)
   if (looksFailed(output) || exits.some(code => code !== null && code !== 0)) return 'failed'
+  // That a dry run ended is not enough: it has to say that it passed.
+  if (checksIn(command).some(run => /\bdry[-_]?run[\w-]*\.\w+/.test(run)) && !looksPassed(output)) return 'unknown'
   const isPassed =
     !isHidden ||
     looksPassed(output) ||

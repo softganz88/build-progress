@@ -585,7 +585,8 @@ describe('test scripts in a tests folder are checks', () => {
       'python3 tests/seed.py',
       '. tests/e2e/env.sh',
       'tests/runtime_env.sh',
-      'tests/dryrun.sh',
+      'scripts/dryrun.sh',
+      './dry-run.sh',
       'tests/run.sh /tmp/x/try.py',
       'bash -n tests/app/run.sh',
       'cat tests/smoke.sh',
@@ -613,6 +614,31 @@ describe('test scripts in a tests folder are checks', () => {
   })
   test('one that fails does not', async ($, on) => {
     expect(await after($, on, 'run 3: FAIL\nrun 4: PASS\nburst: 3/4 passed')).toEqual(['failed', 'todo'])
+  })
+})
+
+describe('a dry run in a tests folder is a check', () => {
+  test('by its name', () => {
+    for (const command of ['tests/dryrun.sh', 'bash tests/dry-run.sh login', 'python3 -I tests/cli/dry_run.py'])
+      expect([command, isCheckCommand(command)]).toEqual([command, true])
+  })
+  test('that has to say it passed: that it ended is not enough', () => {
+    const says = (command: string, text: string, isError?: true) => verdictOf(command, { text, isError })
+    expect(says('bash tests/dryrun.sh 2>&1 | tail -1', 'ALL PASS')).toBe('passed')
+    expect(says('tests/dryrun.sh', 'PASS  copies a file\n\nALL PASS')).toBe('passed')
+    expect(says('bash tests/dryrun.sh 2>&1 | tail -1', '5 FAILED')).toBe('failed')
+    expect(says('tests/dryrun.sh', 'Exit code 1\nno such case', true)).toBe('failed')
+    expect(says('tests/dryrun.sh', 'would copy 3 files')).toBe('unknown')
+    expect(says('tests/dryrun.sh > out.log 2>&1; echo "dry=$?"', 'dry=0')).toBe('unknown')
+  })
+  const DRY = 'bash tests/dryrun.sh 2>&1 | tail -1'
+  const after = async ($: any, on: On, text: string) =>
+    (await played($, on, [...RUN, START_1, EDIT, bash(DRY), DONE_1], { [DRY]: { text } })).icons
+  test('one that passes completes the step', async ($, on) => {
+    expect(await after($, on, 'ALL PASS')).toEqual(['done', 'todo'])
+  })
+  test('one that fails does not', async ($, on) => {
+    expect(await after($, on, '5 FAILED')).toEqual(['failed', 'todo'])
   })
 })
 
