@@ -1,0 +1,57 @@
+/** What the source says about a step, before any check is considered. */
+export type Claim = 'todo' | 'current' | 'done' | 'blocked'
+
+export type Step = {
+  id: string
+  title: string
+  phase: string
+  claim: Claim
+  /** The source itself records a passed check ("PASS", "verified: yes"). */
+  isProven?: boolean
+  /** The source itself says the check is still open ("verified: no"). */
+  isUnproven?: boolean
+  /** Check commands the step names. */
+  checks: string[]
+  note?: string
+}
+
+/** What this session saw happen to a step. Times are epoch milliseconds. */
+export type Mark = {
+  startedAt?: number
+  /** Its last file change, or check without a known result: it is done only with a check passed after this. */
+  openAt?: number
+  doneAt?: number
+  doing?: string
+}
+
+export type Board = {
+  tasks: Step[]
+  file: { path: string; isLog: boolean; steps: Step[] } | null
+  /** The files' times and sizes when last read; a match spares a re-read. */
+  stamp: string
+  marks: Record<string, Mark>
+  /** As a step's `openAt`, for work done while no step was in progress. */
+  looseAt: number
+  passes: { command: string; at: number }[]
+  /** The checks that failed and have not passed since. */
+  failing: string[]
+  /** When the last check failed; 0 once none is failing. */
+  failedAt: number
+  /** Failed checks in a row on the current step. */
+  failures: number
+  failedTests: number
+}
+
+export type Mode = { kind: 'live' } | { kind: 'sample'; since: number }
+
+declare module 'claude-code' {
+  interface PluginState {
+    'build-progress': {
+      board: Shaped<Board>
+      mode: Shaped<Mode>
+      now: number
+      /** Finished phases the person has opened. */
+      opened: string[]
+    }
+  }
+}

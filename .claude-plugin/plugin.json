@@ -1,0 +1,6 @@
+{
+  "name": "build-progress",
+  "version": "0.1.0",
+  "description": "A live build progress panel beside the chat, from Claude's task list, WORK.md or docs/PROGRESS.md",
+  "types": "./types/index.d.ts"
+}

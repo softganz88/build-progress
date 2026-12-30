@@ -1,0 +1,11 @@
+{
+  "name": "softganz88",
+  "owner": { "name": "softganz88" },
+  "plugins": [
+    {
+      "name": "build-progress",
+      "source": "./",
+      "description": "A live build progress panel beside the chat, from Claude's task list, WORK.md or docs/PROGRESS.md"
+    }
+  ]
+}

@@ -1,0 +1,514 @@
+import { describe, expect, mock, test } from 'claude-code/testing'
+import type { On } from 'claude-code'
+
+import { failedTests, isCheckCommand, looksFailed, writesFiles } from '../hooks/checks'
+import { cellTrack, track } from '../hooks/draw'
+import { parseProgress } from '../hooks/parse'
+
+const SURFACES = ['terminal', 'desktop', 'vscode', 'mobile'] as const
+const pane = (bodyColumns = 46, placement: 'dock' | 'inline' | 'widget' = 'dock') =>
+  ({
+    plugin: 'build-progress',
+    component: 'Pane',
+    requestId: 'build-progress',
+    props: { title: 'Build progress', isFocused: false, bodyColumns, placement, scroll: { offset: 0, bodyRows: 40 }, view: {} },
+  }) as const
+const PLAN = 'mcp__ccd_turn__update_plan'
+
+/** Stands for the engine: files from `files`, tool answers from `answers`. */
+const engine = (on: On, files: Record<string, string> = {}, isIntroduced = true) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  const answers: Record<string, { text: string; isError?: true; takes?: number; result?: object }> = {}
+  mock.store(on, isIntroduced ? { isIntroduced: true } : {})
+  on('command.register', () => ({ value: { command: 'progress' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.root', () => ({ value: '/p' }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('fs.stat', (_, e) => {
+    const text = files[e.path.slice(3)]
+    if (text === undefined) throw new Error('failed: ENOENT')
+    return { value: { kind: 'file', size: text.length, mtimeMs: text.length, isLink: false } }
+  })
+  on('fs.read', (_, e) => ({ value: files[e.path.slice(3)] ?? '' }))
+  let id = 0
+  on('tool.call', async (_, e) => {
+    const said = answers[String((e as { command?: string }).command)] ?? { text: '' }
+    if (said.takes) await clock.advance(said.takes)
+    if (said.isError) return { isError: true, result: said.text, text: said.text } as never
+    if (e.tool === 'TaskCreate') return { result: { task: { id: String(++id), subject: '' } } } as never
+    return { result: said.result ?? {}, text: said.text } as never
+  })
+  return { clock, answers }
+}
+const START = { cwd: '/p', surface: 'desktop', isInteractive: true } as const
+const call = ($: { tool: { call: unknown } }, tool: string, args: object = {}) =>
+  ($.tool.call as (e: object) => Promise<unknown>)({ tool, ...args })
+const items = (...rows: [string, string][]) => ({ items: rows.map(([content, status]) => ({ content, status })) })
+
+describe('parsing', () => {
+  test('checkboxes: phases, marks, blocked reasons, checks, no nested or fenced', () => {
+    const { steps, isLog } = parseProgress(
+      '# App\n## One\n- [x] A thing\n  - [ ] detail\n- [~] B\n## Two\n- [ ] C (check: `pnpm test`)\n- [ ] D — blocked: no key\n- [!] E\n```\n- [ ] no\n```\n## Out of scope\n- [ ] never\n',
+    )
+    expect(isLog).toBe(false)
+    expect(steps.map(s => [s.phase, s.title, s.claim, s.note ?? ''])).toEqual([
+      ['One', 'A thing', 'done', ''],
+      ['One', 'B', 'current', ''],
+      ['Two', 'C', 'todo', ''],
+      ['Two', 'D', 'blocked', 'no key'],
+      ['Two', 'E', 'blocked', ''],
+    ])
+    expect(steps[2]?.checks).toEqual(['pnpm test'])
+  })
+
+  test('tables: a step and a status column; acceptance tables are left out', () => {
+    const { steps } = parseProgress(
+      '## Slices\n| # | Slice | Status | Verified in app |\n|---|---|---|---|\n| 1 | Shell | done | yes |\n| 2 | Data | done | no |\n| 3 | List | in progress | |\n\n## AC\n| AC | Status |\n|---|---|\n| 1.1 | pass |\n',
+    )
+    expect(steps.map(s => [s.title, s.claim, s.isProven ?? false, s.isUnproven ?? false])).toEqual([
+      ['Shell', 'done', true, false],
+      ['Data', 'done', false, true],
+      ['List', 'current', false, false],
+    ])
+  })
+
+  test('feature tables drop the slug and keep the blocker', () => {
+    const { steps } = parseProgress(
+      '| Feature | Status | Note |\n|---|---|---|\n| f01-empty — Empty state | passing | |\n| f19-seed — Demo seed | blocked | test defect |\n| f20-x — Later one | failing | |\n',
+    )
+    expect(steps.map(s => [s.title, s.claim, s.note ?? ''])).toEqual([
+      ['Empty state', 'done', ''],
+      ['Demo seed', 'blocked', 'test defect'],
+      ['Later one', 'todo', ''],
+    ])
+  })
+
+  test('gate lines are a log', () => {
+    const { isLog, steps } = parseProgress('p0/intake | a1 | - | - | PASS\np4/01-import | b2 | LOW | 1 | PASS\n')
+    expect(isLog).toBe(true)
+    expect(steps.map(s => [s.phase, s.title])).toEqual([['Phase 0', 'intake'], ['Phase 4', 'import']])
+  })
+})
+
+test('which commands are checks, failures and writes', () => {
+  for (const c of ['pnpm test', 'cd app && cargo clippy -- -D warnings', 'CI=1 npx vitest run | tail -5', './scripts/check.sh', 'npm run build', 'pnpm --filter web run lint', 'python3 -m pytest -q'])
+    expect([c, isCheckCommand(c)]).toEqual([c, true])
+  for (const c of ['cat tests/a.ts', 'grep -r test src', 'git commit -m "test"', 'ls build', 'npm install'])
+    expect([c, isCheckCommand(c)]).toEqual([c, false])
+  expect(looksFailed('3 passed, 1 failed')).toBe(true)
+  expect(looksFailed('12 passed, 0 failed')).toBe(false)
+  expect(looksFailed('# pass 3\n# fail 2\n')).toBe(true)
+  expect(looksFailed('ℹ fail 0\n')).toBe(false)
+  expect(['3 passed, 1 failed', 'ℹ fail 2\n', 'error: nope'].map(failedTests)).toEqual([1, 2, 0])
+  expect(writesFiles('sed -i s/a/b/ x.ts')).toBe(true)
+  expect(writesFiles('echo hi > src/a.ts')).toBe(true)
+  expect(writesFiles('ls 2>/dev/null; x 2>&1')).toBe(false)
+})
+
+test('a step that changed files is done only once a check passes after it', async ($, on) => {
+  const { clock, answers } = engine(on)
+  answers['pnpm test'] = { text: 'Exit code 1\n1 failed', isError: true }
+  await $.session.start(START)
+  await call($, PLAN, items(['Read', 'in_progress'], ['Write it', 'pending'], ['Ship', 'pending']))
+  const ui = await $.ui.mount({ ...pane(), surface: 'desktop' })
+  const has = async (text: RegExp) => (await ui.find({ type: 'Text', text })) !== undefined
+  const count = async () => {
+    const alts = (await ui.findAll({ type: 'Svg' })).map(s => String(s.props.alt))
+    return alts.find(alt => alt.endsWith('steps done'))?.replace(' steps done', '')
+  }
+
+  await clock.advance(65_000)
+  expect(await has(/^1:05$/)).toBe(true)
+
+  // No files changed: done on Claude's word.
+  await call($, PLAN, { advance: true })
+  expect(await count()).toBe('1 of 3')
+
+  await call($, 'Edit', { file_path: '/p/a.ts' })
+  await clock.advance(1000)
+  await call($, PLAN, { advance: true })
+  expect(await count()).toBe('1 of 3')
+  expect(await has(/Waiting for its check/)).toBe(true)
+
+  await call($, 'Bash', { command: 'pnpm test' })
+  expect(await count()).toBe('1 of 3')
+  expect(await has(/^1 test failed$/)).toBe(true)
+
+  // A zero exit that hides a failure is no pass.
+  answers['pnpm test'] = { text: '2 failed' }
+  await call($, 'Bash', { command: 'pnpm test' })
+  expect(await count()).toBe('1 of 3')
+
+  answers['pnpm test'] = { text: '9 passed' }
+  await call($, 'Bash', { command: 'pnpm test' })
+  expect(await count()).toBe('2 of 3')
+  await call($, 'mcp__ccd_turn__wrap_up', { recap: 'x' })
+  expect(await count()).toBe('3 of 3')
+  await ui.unmount()
+})
+
+test('wrapping up ends the list, unless work is left', async ($, on) => {
+  engine(on)
+  await $.session.start(START)
+  const ui = await $.ui.mount({ ...pane(), surface: 'desktop' })
+  const count = async () =>
+    (await ui.findAll({ type: 'Svg' })).map(s => String(s.props.alt)).find(alt => alt.endsWith('steps done'))
+  const after = async (end: object, last = 'Summarize') => {
+    await call($, PLAN, items(['Search', 'in_progress'], ['Read', 'pending'], [last, 'pending']))
+    await call($, PLAN, { advance: true })
+    await call($, 'mcp__ccd_turn__wrap_up', { recap: 'x', ...end })
+    return count()
+  }
+  // Claude never started the last step, as in a real search session.
+  expect(await after({})).toBe('3 of 3 steps done')
+  expect(await after({ ask: 'Which fix first?' })).toBe('2 of 3 steps done')
+  expect(await after({ ask: 'Is it light?', blocked: true })).toBe('1 of 3 steps done')
+  expect(await after({}, 'Sign (blocked: no key)')).toBe('2 of 3 steps done')
+  // A last step that changed files still waits for its check.
+  await call($, PLAN, items(['Write', 'in_progress']))
+  await call($, 'Edit', { file_path: '/p/a.ts' })
+  await call($, 'mcp__ccd_turn__wrap_up', { recap: 'x' })
+  expect(await count()).toBe('0 of 1 steps done')
+  await ui.unmount()
+})
+
+test('TaskCreate and TaskUpdate make a list too', async ($, on) => {
+  engine(on)
+  await $.session.start(START)
+  await call($, 'TaskCreate', { subject: 'One', description: '' })
+  await call($, 'TaskCreate', { subject: 'Two (blocked: no key)', description: '' })
+  await call($, 'TaskUpdate', { taskId: '1', status: 'completed' })
+  const ui = await $.ui.mount({ ...pane(), surface: 'terminal' })
+  expect((await ui.find({ type: 'Text', text: /^of 2 steps$/ }))?.text).toBe('of 2 steps')
+  expect((await ui.find({ type: 'Text', text: /^1 needs you$/ }))?.props.color).toBe('error')
+  expect(await ui.find({ type: 'Text', text: /^no key$/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a progress file wins, updates live, and needs its named check', async ($, on) => {
+  const files: Record<string, string> = { 'WORK.md': 'Just prose.', 'docs/PROGRESS.md': '## A\n- [x] Old\n- [ ] New (check: `cargo test`)\n## B\n- [ ] Last\n' }
+  const { clock } = engine(on, files)
+  await $.session.start(START)
+  await call($, PLAN, items(['From Claude', 'in_progress']))
+  const ui = await $.ui.mount({ ...pane(), surface: 'desktop' })
+  const has = async (text: RegExp) => (await ui.find({ type: 'Text', text })) !== undefined
+  const count = async () =>
+    (await ui.findAll({ type: 'Svg' })).map(x => String(x.props.alt)).find(alt => alt.endsWith('steps done'))
+  expect(await count()).toBe('1 of 3 steps done')
+  expect(await has(/From Claude/)).toBe(false)
+
+  files['docs/PROGRESS.md'] = '## A\n- [x] Old\n- [x] New (check: `cargo test`)\n## B\n- [ ] Last one\n'
+  await clock.advance(3000)
+  expect(await has(/Last one/)).toBe(true)
+  expect(await count()).toBe('1 of 3 steps done')
+  await call($, 'Bash', { command: 'pnpm lint' })
+  expect(await count()).toBe('1 of 3 steps done')
+  await call($, 'Bash', { command: 'cargo test' })
+  expect(await count()).toBe('2 of 3 steps done')
+  await ui.unmount()
+})
+
+test('a failing check counts its attempts and says what Claude is doing', async ($, on) => {
+  const { clock, answers } = engine(on)
+  await $.session.start(START)
+  await call($, PLAN, items(['Build it', 'in_progress'], ['Ship', 'pending']))
+  const ui = await $.ui.mount({ ...pane(), surface: 'desktop' })
+  const has = async (text: RegExp) => (await ui.find({ type: 'Text', text })) !== undefined
+  await call($, 'Edit', { file_path: '/p/src/grid.ts' })
+  expect(await has(/^Editing grid\.ts$/)).toBe(true)
+  await clock.advance(1000)
+  answers['pnpm test'] = { text: 'Exit code 1\n2 failed', isError: true }
+  await call($, 'Bash', { command: 'pnpm test', description: 'Run the tests' })
+  expect(await has(/^2 tests failed\. Fixing, attempt 1$/)).toBe(true)
+  await clock.advance(1000)
+  await call($, 'Bash', { command: 'pnpm test' })
+  expect(await has(/attempt 2$/)).toBe(true)
+  const line = await $.ui.mount({ ...pane(28), surface: 'vscode' })
+  expect((await line.findAll({ type: 'Text' })).map(t => t.text)).toEqual(['Build it', '0:02', 'Check failed', '0/2'])
+  await line.unmount()
+  answers['pnpm test'] = { text: '9 passed' }
+  await call($, 'Bash', { command: 'pnpm test', description: 'Run the tests' })
+  expect(await has(/failed/)).toBe(false)
+  expect(await has(/^Run the tests$/)).toBe(true)
+  await ui.unmount()
+})
+
+test("a step's clock starts when its first command does", async ($, on) => {
+  const { answers } = engine(on, { 'WORK.md': '- [ ] One\n- [ ] Two\n' })
+  await $.session.start(START)
+  answers['pnpm test'] = { text: '', takes: 30_000 }
+  await call($, 'Bash', { command: 'pnpm test', description: 'Run the tests' })
+  const ui = await $.ui.mount({ ...pane(), surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /^0:30$/ })).toBeDefined()
+  await ui.unmount()
+})
+
+test('a build without checks does not claim that they passed', async ($, on) => {
+  engine(on)
+  await $.session.start(START)
+  await call($, PLAN, items(['Read', 'completed']))
+  const ui = await $.ui.mount({ ...pane(), surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /^All steps done$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /checks passed/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+test('the bar has one segment per step, also when steps outnumber cells', () => {
+  const done = (n: number) => Array.from({ length: n }, () => 'done' as const)
+  expect(track([done(3), done(4)]).match(/<rect/g)).toHaveLength(7)
+  expect(track([done(200)])).not.toContain('width="-')
+  for (const phases of [[done(3), done(4)], [done(68)], [done(1)]])
+    expect(cellTrack(phases, 42).map(c => c.text).join('')).toHaveLength(42)
+})
+
+test('plays its three states, then switches to live; finished phases open on a press; one line when narrow', async ($, on) => {
+  const { clock } = engine(on, {}, false)
+  await $.session.start(START)
+  const texts = async (surface: (typeof SURFACES)[number], columns = 46) => {
+    const ui = await $.ui.mount({ ...pane(columns), surface })
+    const all = (await ui.findAll({ type: 'Text' })).map(t => t.text)
+    await ui.unmount()
+    return all
+  }
+  const scenes: [string[], string[]][] = [
+    [['1 needs you', 'Foundations, 3 steps', '31:36', 'Writing the arrow-key handler', '1:52', 'Needs your signing key'], ['Keyboard navigation', '1:52', '1 needs you', '7/12']],
+    [['5 left', '2 tests failed. Fixing, attempt 2 of 3', '4:31'], ['Keyboard navigation', '4:31', 'Check failed', '7/12']],
+    [['All checks passed', 'Release, 2 steps', '5:24', 'Total build time', '1:04:00'], ['Build finished', '1:04:00', '12/12']],
+  ]
+  for (const [full, narrow] of scenes) {
+    for (const surface of SURFACES) {
+      const all = await texts(surface)
+      for (const text of [...full, 'of 12 steps']) expect([surface, all]).toEqual([surface, expect.arrayContaining([text])])
+      const line = await texts(surface, 28)
+      expect(surface === 'terminal' ? line.slice(1) : line).toEqual(narrow)
+    }
+    await clock.advance(12_000)
+  }
+  const ui = await $.ui.mount({ ...pane(), surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /Full-text search/ })).toBeUndefined()
+  await ui.press({ key: 'phase:1:Core' })
+  expect(await ui.find({ type: 'Text', text: /Full-text search/ })).toBeDefined()
+  await ui.press({ key: 'phase:1:Core' })
+  expect(await ui.find({ type: 'Text', text: /Full-text search/ })).toBeUndefined()
+  await ui.press({ key: 'live' })
+  expect(await ui.find({ type: 'Text', text: /No steps yet/ })).toBeDefined()
+  await ui.unmount()
+})
+
+/** Runs tool calls and gives the state of each step, from its icon. */
+const played = async ($: Parameters<typeof call>[0] & { session: any; ui: any }, on: On, calls: [string, object?][], answers = {}) => {
+  Object.assign(engine(on).answers, answers)
+  await $.session.start(START)
+  const ui = await $.ui.mount({ ...pane(), surface: 'desktop' })
+  for (const [tool, args] of calls) await call($, tool, args)
+  const icons = (await ui.findAll({ type: 'Svg' })).slice(2).map((s: any) => String(s.props.alt))
+  const texts = (await ui.findAll({ type: 'Text' })).map((s: any) => String(s.text))
+  await ui.unmount()
+  return { icons, texts }
+}
+const RUN: [string, object?][] = [['TaskCreate', { subject: 'Run' }], ['TaskCreate', { subject: 'Next' }]]
+const START_1: [string, object] = ['TaskUpdate', { taskId: '1', status: 'in_progress' }]
+const DONE_1: [string, object] = ['TaskUpdate', { taskId: '1', status: 'completed' }]
+const EDIT: [string, object] = ['Edit', { file_path: '/p/a.ts' }]
+const bash = (command: string): [string, object] => ['Bash', { command }]
+const FAILS = { text: 'Exit code 1\nℹ pass 0\nℹ fail 1', isError: true }
+
+describe('a failing check never shows ✓', () => {
+  test('on a step that changed no files', async ($, on) => {
+    const { icons } = await played($, on, [...RUN, START_1, bash('node --test'), DONE_1], { 'node --test': FAILS })
+    expect(icons).toEqual(['failed', 'todo'])
+  })
+  test('when another kind of check passes after it', async ($, on) => {
+    const calls = [...RUN, START_1, EDIT, bash('node --test'), bash('npm run lint'), DONE_1]
+    expect((await played($, on, calls, { 'node --test': FAILS })).icons).toEqual(['failed', 'todo'])
+  })
+  test('when the same kind passes on another file; the failed one passing clears it', async ($, on) => {
+    const calls = [...RUN, START_1, EDIT, bash('node --test b.test.mjs'), bash('node --test a.test.mjs'), DONE_1]
+    const { icons } = await played($, on, calls, { 'node --test b.test.mjs': FAILS })
+    expect(icons).toEqual(['failed', 'todo'])
+  })
+  test('when all of that kind passes later, it is mended', async ($, on) => {
+    const calls = [...RUN, START_1, EDIT, bash('node --test b.test.mjs'), bash('npm test'), DONE_1]
+    expect((await played($, on, calls, { 'node --test b.test.mjs': FAILS })).icons).toEqual(['done', 'todo'])
+  })
+  test('when it passed before', async ($, on) => {
+    const calls = [...RUN, START_1, EDIT, bash('npm test'), bash('node --test'), DONE_1]
+    expect((await played($, on, calls, { 'node --test': FAILS })).icons).toEqual(['failed', 'todo'])
+  })
+  test('on a step that was never marked as started', async ($, on) => {
+    const { icons } = await played($, on, [...RUN, EDIT, bash('node --test'), DONE_1], { 'node --test': FAILS })
+    expect(icons).toEqual(['failed', 'todo'])
+  })
+})
+
+describe('no ✓ without a check that passed', () => {
+  test('files changed while no step was in progress', async ($, on) => {
+    expect((await played($, on, [...RUN, EDIT, DONE_1])).icons).toEqual(['unchecked', 'todo'])
+  })
+  test('the step was reworded after its files changed', async ($, on) => {
+    const calls: [string, object?][] = [
+      [PLAN, items(['Write a', 'in_progress'], ['Next', 'pending'])],
+      EDIT,
+      [PLAN, items(['Write a.ts', 'in_progress'], ['Next', 'pending'])],
+      [PLAN, { advance: true }],
+    ]
+    expect((await played($, on, calls)).icons).toEqual(['unchecked', 'current'])
+  })
+  test('the command only mentions a check', async ($, on) => {
+    const calls = [...RUN, START_1, EDIT, bash("cat > ci.sh <<'E'\nnpm test\nE"), bash('git commit -m "wip; npm test later"'), DONE_1]
+    expect((await played($, on, calls)).icons).toEqual(['unchecked', 'todo'])
+  })
+  test('the exit code and the result are hidden', async ($, on) => {
+    const calls = [...RUN, START_1, EDIT, bash('node --test 2>&1 | tail -1'), DONE_1]
+    const { icons } = await played($, on, calls, { 'node --test 2>&1 | tail -1': { text: '# duration_ms 40' } })
+    expect(icons).toEqual(['unchecked', 'todo'])
+  })
+  test('the output is hidden but the exit code is printed', async ($, on) => {
+    const hidden = 'node --test > /dev/null 2>&1; echo "exit $?"'
+    const calls = [...RUN, START_1, EDIT, bash(hidden), DONE_1]
+    expect((await played($, on, calls, { [hidden]: { text: 'exit 1' } })).icons).toEqual(['failed', 'todo'])
+  })
+  test('the check was moved to the background', async ($, on) => {
+    const calls = [...RUN, START_1, EDIT, bash('node --test'), DONE_1]
+    const moved = { text: 'Command running in background with ID: b1', result: { backgroundTaskId: 'b1' } }
+    expect((await played($, on, calls, { 'node --test': moved })).icons).toEqual(['unchecked', 'todo'])
+  })
+})
+
+describe('commands that only look like a pass', () => {
+  const after = async ($: any, on: On, command: string, text: string, first: [string, object][] = []) =>
+    (await played($, on, [...RUN, START_1, EDIT, ...first, bash(command), DONE_1], { [command]: { text }, 'node tests/a.test.js': FAILS })).icons
+  test('npm ci installs', async ($, on) => {
+    expect(await after($, on, 'npm ci', 'added 90 packages')).toEqual(['unchecked', 'todo'])
+  })
+  test('a check left running with &', async ($, on) => {
+    expect(await after($, on, 'npm test > log.txt 2>&1 &', '')).toEqual(['unchecked', 'todo'])
+  })
+  test('a first check whose exit code the next one replaces', async ($, on) => {
+    expect(await after($, on, 'npm test > /dev/null; npm run lint', '')).toEqual(['unchecked', 'todo'])
+  })
+  test('another test script than the one that failed', async ($, on) => {
+    expect(await after($, on, 'node tests/b.test.js', '', [bash('node tests/a.test.js')])).toEqual(['failed', 'todo'])
+  })
+  test('a type check that prints nothing through head did pass', async ($, on) => {
+    expect(await after($, on, 'tsc --noEmit 2>&1 | head -20', '')).toEqual(['done', 'todo'])
+  })
+})
+
+test('a check that fails after the last step takes back "All checks passed"', async ($, on) => {
+  const calls: [string, object?][] = [RUN[0]!, START_1, bash('npm test'), DONE_1]
+  expect((await played($, on, calls)).texts).toContain('All checks passed')
+})
+test('the same, with the failure', async ($, on) => {
+  const calls: [string, object?][] = [RUN[0]!, START_1, bash('npm test'), DONE_1, bash('node --test')]
+  const { texts } = await played($, on, calls, { 'node --test': FAILS })
+  expect(texts).not.toContain('All checks passed')
+  expect(texts).toContain('Check failed')
+})
+
+test('a step added in place of a dropped one starts its own clock', async ($, on) => {
+  const { clock } = engine(on)
+  await $.session.start(START)
+  const ui = await $.ui.mount({ ...pane(), surface: 'desktop' })
+  await call($, PLAN, items(['Old', 'in_progress'], ['Next', 'pending']))
+  await clock.advance(60_000)
+  await call($, PLAN, items(['Next', 'in_progress'], ['New', 'pending']))
+  await call($, PLAN, { advance: true })
+  expect(await ui.find({ type: 'Text', text: /^1:0/ })).toBe(undefined)
+  await ui.unmount()
+})
+
+test('a refused command is not a failed check', async ($, on) => {
+  const refused = { text: "The user doesn't want to proceed with this tool use.", isError: true }
+  const { icons } = await played($, on, [...RUN, START_1, bash('npm test')], { 'npm test': refused })
+  expect(icons).toEqual(['current', 'todo'])
+})
+
+test('a script that only reads does not wait for a check', async ($, on) => {
+  const calls = [...RUN, START_1, bash("awk '$3 > 5' data.csv"), bash("python3 - <<'E'\nif a > b: print(1)\nE"), DONE_1]
+  expect((await played($, on, calls)).icons).toEqual(['done', 'todo'])
+})
+
+test('two steps in progress both show as current', async ($, on) => {
+  const { icons } = await played($, on, [...RUN, START_1, ['TaskUpdate', { taskId: '2', status: 'in_progress' }]])
+  expect(icons).toEqual(['current', 'current'])
+})
+
+test('a resume brings the list back: every write is kept with the conversation', async ($, on) => {
+  const kept: unknown[] = []
+  on('state.set', { plugin: 'build-progress', key: 'board' } as never, (_: unknown, e: any, next: any) => {
+    kept.push(e.lasts)
+    return next(e)
+  })
+  await played($, on, [...RUN, START_1, EDIT, bash('npm test'), DONE_1])
+  expect(kept.length > 0).toBe(true)
+  expect(kept.every(lasts => lasts === 'transcript')).toBe(true)
+})
+
+test('after /clear the progress file shows again', async ($, on) => {
+  const { clock } = engine(on, { 'WORK.md': '- [~] Write the parser\n- [ ] Publish\n' })
+  // Stands for /clear: the board reads as never written, until the next write.
+  let isCleared = false
+  const BOARD = { plugin: 'build-progress', key: 'board' } as never
+  on('state.get', BOARD, (_: unknown, e: any, next: any) =>
+    isCleared ? { value: { value: undefined, version: 0 } } : next(e),
+  )
+  on('state.set', BOARD, (_: unknown, e: any, next: any) => {
+    isCleared = false
+    return next(e)
+  })
+  await $.session.start(START)
+  isCleared = true
+  await clock.advance(2000)
+  const ui = await $.ui.mount({ ...pane(), surface: 'desktop' })
+  expect(await ui.find({ type: 'Text', text: /^Write the parser$/ })).not.toBe(undefined)
+  await ui.unmount()
+})
+
+// The scroll itself needs a real window: the kit has no `ui.scroll`.
+test('a long plan scrolls under a count that stays put', async ($, on) => {
+  engine(on)
+  await $.session.start(START)
+  const ui = await $.ui.mount({ ...pane(), surface: 'terminal' })
+  const plan = Array.from({ length: 40 }, (_, i): [string, string] => [
+    `Step ${i + 1}`,
+    i < 25 ? 'completed' : i === 25 ? 'in_progress' : 'pending',
+  ])
+  await call($, PLAN, items(...plan))
+  const list = (await ui.findAll({ type: 'Box' })).find((box: any) => box.props.overflowY === 'scroll') as any
+  expect(/Step 26/.test(list?.text ?? '')).toBe(true)
+  expect(/of 40 steps/.test(list?.text ?? '')).toBe(false)
+  expect((await ui.findAll({ type: 'Box' })).some((box: any) => (box.key ?? box.props.key) === 'step:Step 26')).toBe(true)
+  await ui.unmount()
+})
+
+test('off the terminal a long plan folds its earlier finished steps, so the current one is near the top', async ($, on) => {
+  engine(on)
+  await $.session.start(START)
+  const ui = await $.ui.mount({ ...pane(), surface: 'desktop' })
+  const words = async () => (await ui.findAll({ type: 'Text' })).map((text: any) => String(text.text))
+  const plan = (length: number, at: number) =>
+    items(
+      ...Array.from({ length }, (_, i): [string, string] => [
+        `Step ${i + 1}`,
+        i < at ? 'completed' : i === at ? 'in_progress' : 'pending',
+      ]),
+    )
+  await call($, PLAN, plan(40, 25))
+  // No times: these steps were done before they were seen.
+  expect((await words()).slice(0, 7)).toEqual(['of 40 steps', '15 left', 'Earlier, 23 steps', '', 'Step 24', 'Step 25', 'Step 26'])
+  expect(await words()).not.toContain('Step 1')
+  const fold = (await ui.findAll({ type: 'Button' })).find((button: any) => /Earlier/.test(String(button.props.label))) as any
+  await ui.press({ key: String(fold.key ?? fold.props.key) } as never)
+  expect(await words()).toContain('Step 1')
+  // Unfinished steps are never folded.
+  for (const at of [0, 1, 2, 3]) {
+    await call($, PLAN, plan(40, at))
+    expect((await words()).filter(text => /^Step/.test(text)).length).toBe(40)
+  }
+  // A short list shows every step.
+  await call($, PLAN, plan(10, 8))
+  expect(await words()).toContain('Step 1')
+  expect((await words()).some(text => /^Earlier/.test(text))).toBe(false)
+  await ui.unmount()
+})
