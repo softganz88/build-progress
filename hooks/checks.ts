@@ -10,6 +10,8 @@ const RUNNERS = [
   /^(ctest|cmake\s+--build|(\.\/)?gradlew?\s+.*(test|check|build)|mvn\s+.*(test|verify|package)|dotnet\s+(test|build)|shellcheck)\b/,
   /^claude\s+plugin\s+(test|validate)\b/,
   /^((ba|z)?sh|python3?|node)?\s*[\w./~${}-]*(test|check|verify|gate)[\w-]*\.(sh|py|m?js|ts)\b/,
+  // In a tests folder a plainer name will do, such as tests/gui/run.sh. One that is given a script only runs that.
+  /^((ba|z)?sh|python3?(\s+-[A-Za-z]+)*|node)?\s*([\w./~${}-]*\/)?(tests?|e2e)\/([\w.-]+\/)*((run|smoke|e2e|scenarios?|acceptance)(?![a-z])|[\w-]*(test|check))[\w-]*\.(sh|py|m?js|ts)\b(?!.*\s\S+\.(sh|py|m?js|ts)\b)/,
 ]
 
 /** The command without what it only quotes: heredoc bodies, and separators inside quotes. */
@@ -80,6 +82,9 @@ export const covers = (passed: string, failed: string): boolean => {
   )
 }
 
+/** Fewer passed than there are, or a count in capitals: "13/20 passed", "11 of 13 parts passed", "40 PASS, 1 FAIL". */
+const FAILED_PART = /\b(\d+) ?(?:\/|of) ?(?!\1\b)\d+ (?:\w+ )?passed\b|\b\d+ PASS\W+[1-9]\d* FAIL\b/
+
 /** A count after its word: "failures=2", "passed 460 failed 3". */
 const FAILED_LABEL = /\b(?:failed|failures?)[=:][ \t]*([1-9]\d*)|\bpass(?:ed)?[ \t]+\d+\W+fail(?:ed|ures)?[ \t]+([1-9]\d*)/
 
@@ -88,6 +93,7 @@ const FAILED_LABEL = /\b(?:failed|failures?)[=:][ \t]*([1-9]\d*)|\bpass(?:ed)?[ 
  */
 export const looksFailed = (output: string): boolean =>
   FAILED_LABEL.test(output) ||
+  FAILED_PART.test(output) ||
   /(?<!=|\bpass(ed)?[ \t]+)\b[1-9]\d*[ \t]+((tests?|checks?)[ \t]+)?(failed|failing|failures?|errors?)\b(?![ \t]*\[\])|^\s*(FAIL|FAILED)\b|^error(\[\w+\])?:|test result: FAILED|error TS\d+|ELIFECYCLE|npm ERR!|^not ok\b|^\w+: FAIL\b|^\W*fail [1-9]\d*\s*$|^\s*[1-9]\d* fail$|^\(fail\)|\bexit(ed)?( code| status)?[:= ]+[1-9]\d*\b(?!;[ \t]*\})/m.test(output)
 
 /** How many tests a check's output says failed; 0 when it does not say. */
@@ -98,6 +104,7 @@ export const failedTests = (output: string): number => {
 }
 
 const looksPassed = (output: string): boolean =>
+  /\b([1-9]\d*) ?(?:\/|of) ?\1 (?:\w+ )?passed\b|\b[1-9]\d* PASS\W+0 FAIL\b|^(?:[\w-]+: )?all (?:tests|checks) passed\b/im.test(output) ||
   /\b0\s+(tests?\s+)?(failed|failing|failures?|errors?)\b|\bfail(ed|ures)?:?\s+0\b|\b[1-9]\d*\s+(tests?\s+)?(passed|passing)\b|test result: ok|^ok\b|^OK\b|^\w+: PASS\b|^\w+ PASS$/m.test(output)
 
 /** The command's parts, with the separators between them. */

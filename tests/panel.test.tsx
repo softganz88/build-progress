@@ -564,6 +564,58 @@ describe('a finished build shows as finished', () => {
   })
 })
 
+describe('test scripts in a tests folder are checks', () => {
+  test('by their name', () => {
+    for (const command of [
+      'tests/app/run.sh',
+      './tests/run.sh --shots out',
+      'bash tests/run_gui.sh',
+      'DISPLAY=:97 timeout 900 tests/smoke.sh S0',
+      '"$P/tests/gui/run.sh" $S/shots',
+      'tests/scenario2.sh 20 burst',
+      'node tests/e2e/run.mjs --bin target/debug/app',
+      'python3 -I tests/gui_check.py big',
+      'test/acceptance.sh',
+    ])
+      expect([command, isCheckCommand(command)]).toEqual([command, true])
+  })
+  test('but no helpers, and none that only runs the script it is given', () => {
+    for (const command of [
+      'tests/make_fixtures.sh',
+      'python3 tests/seed.py',
+      '. tests/e2e/env.sh',
+      'tests/runtime_env.sh',
+      'tests/dryrun.sh',
+      'tests/run.sh /tmp/x/try.py',
+      'bash -n tests/app/run.sh',
+      'cat tests/smoke.sh',
+      'chmod +x tests/gui/run.sh',
+      './run.sh',
+      'latest/run.sh',
+    ])
+      expect([command, isCheckCommand(command)]).toEqual([command, false])
+  })
+  test('what they print', () => {
+    const says = (text: string) => verdictOf('tests/run.sh 2>&1 | tail -4', { text })
+    for (const text of ['passed 129, failed 0', 'smoke: 0 failed', 'scenario2 burst: 20/20 passed', '13 of 13 parts passed', '41 PASS, 0 FAIL', 'verify: all checks passed'])
+      expect([text, says(text)]).toEqual([text, 'passed'])
+    for (const text of ['scenario2 burst: 13/20 passed', '1/10 passed', '11 of 13 parts passed', '40 PASS, 1 FAIL', 'smoke: 1 failed'])
+      expect([text, says(text)]).toEqual([text, 'failed'])
+    // The end of a list says nothing about what came before it.
+    for (const text of ['PASS: opens a file\nPASS: no panic in the log', 'not all checks passed', '2 not passed'])
+      expect([text, says(text)]).toEqual([text, 'unknown'])
+  })
+  const RUN_SH = 'tests/app/run.sh 2>&1 | tail -4'
+  const after = async ($: any, on: On, text: string) =>
+    (await played($, on, [...RUN, START_1, EDIT, bash(RUN_SH), DONE_1], { [RUN_SH]: { text } })).icons
+  test('one that passes completes the step', async ($, on) => {
+    expect(await after($, on, 'passed 129, failed 0\nartifacts: /tmp/x')).toEqual(['done', 'todo'])
+  })
+  test('one that fails does not', async ($, on) => {
+    expect(await after($, on, 'run 3: FAIL\nrun 4: PASS\nburst: 3/4 passed')).toEqual(['failed', 'todo'])
+  })
+})
+
 const py = (script: string, args = '') => `python3 -${args} <<'E'\n${script}\nE`
 
 describe('code changed by an inline Python script needs a check again', () => {
