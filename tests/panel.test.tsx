@@ -1,7 +1,7 @@
 import { describe, expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { covers, failedTests, isCheckCommand, looksFailed, verdictOf, writesFiles } from '../hooks/checks'
+import { covers, failedTests, isAbout, isCheckCommand, looksFailed, verdictOf, writesFiles } from '../hooks/checks'
 import { cellTrack, track } from '../hooks/draw'
 import { parseProgress } from '../hooks/parse'
 
@@ -1314,7 +1314,8 @@ describe('a command that is a check only because a step names it', () => {
     for (const [command, said] of did) {
       if (said) answers[command] = said
       await clock.advance(100)
-      await call($, 'Bash', { command })
+      const edited = /^Edit (.*)/.exec(command)?.[1]
+      await (edited ? call($, 'Edit', { file_path: `/p/${edited}` }) : call($, 'Bash', { command }))
     }
     files['WORK.md'] = `- [x] One (check: ${check})\n- [ ] Two\n\n`
     await clock.advance(2100)
@@ -1384,6 +1385,58 @@ describe('a command that is a check only because a step names it', () => {
   test('beside a build, both passed', async ($, on) => {
     const both = 'npm run build && node dist/cli.js --version'
     expect(await shown($, on, `\`${both}\``, [[both]], 'cli.ts')).toBe('done')
+  })
+
+  describe('needs to pass again', () => {
+    const OK = [NODE, { text: '' }] as Did
+    const again = (command: string, check = named, first = NODE, then: Did[] = []) => async ($: any, on: On) =>
+      shown($, on, check, [[first], [command], ...then])
+
+    test('once the notes it looks at are changed', async ($, on) => {
+      expect(await shown($, on, named, [OK, ['Edit README.md']])).toBe('unchecked')
+    })
+    test('by a shell command', async ($, on) => {
+      expect(await again("sed -i 's/--json//' README.md")($, on)).toBe('unchecked')
+    })
+    test('by a line added to them', async ($, on) => {
+      expect(await again('cd /p && echo more >> README.md')($, on)).toBe('unchecked')
+    })
+    test('by a script', async ($, on) => {
+      expect(await again("python3 - <<'E'\nopen('README.md', 'w').write('x')\nE")($, on)).toBe('unchecked')
+    })
+    test('and has then passed', async ($, on) => {
+      expect(await again('echo more >> README.md', named, NODE, [OK])($, on)).toBe('done')
+    })
+    test('or passes in the command that changes them', async ($, on) => {
+      expect(await again(`echo more >> README.md && ${NODE}`)($, on)).toBe('done')
+    })
+    test('when it looks at the folder they are in', async ($, on) => {
+      const grep = 'grep -rq "## Use" docs'
+      expect(await again('echo more >> docs/guide/a.md', `\`${grep}\``, grep)($, on)).toBe('unchecked')
+    })
+    test('also when it is a known check', async ($, on) => {
+      const lint = 'npx prettier --check README.md'
+      expect(await again('echo more >> README.md', `\`${lint}\``, lint)($, on)).toBe('unchecked')
+    })
+
+    test('which files a check looks at', () => {
+      const about = (path: string, ...checks: string[]) => checks.map(check => isAbout(check, path))
+      const yes = ['grep -q x docs/a.md', 'cd docs && grep -q x a.md', 'grep -q x ./docs/a.md', 'grep -q x /p/docs/a.md', 'grep -rq x docs/', 'grep -rq x .', 'npx markdownlint "**/*.md"', 'cat docs/*.md']
+      expect(about('docs/a.md', ...yes)).toEqual(yes.map(() => true))
+      const no = ['grep -q x README.md', 'grep -q x docs/b.md', 'grep -rq x src', 'npx eslint .', 'npm test', 'node -e "2 * 3"', 'cat src/*.md', 'node docs/a.mjs']
+      expect(about('docs/a.md', ...no)).toEqual(no.map(() => false))
+    })
+
+    test('but not for other notes', async ($, on) => {
+      expect(await shown($, on, named, [OK, ['Edit CHANGELOG.md'], ['echo more >> docs/a.md'], ['cat README.md > /tmp/README.md']])).toBe('done')
+    })
+    test('nor for notes that a test run does not name', async ($, on) => {
+      expect(await again('echo more >> README.md', '`npm test`', 'npm test')($, on)).toBe('done')
+    })
+    test('nor when only the progress file changed, which marks the step', async ($, on) => {
+      const grep = 'grep -q "One" WORK.md'
+      expect(await shown($, on, `\`${grep}\``, [[grep], ['Edit WORK.md'], ["sed -i 's/~/x/' WORK.md"]])).toBe('done')
+    })
   })
 
   test('is one only where the plan names a command', () => {

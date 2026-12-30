@@ -1,5 +1,5 @@
 import type { Board, Claim, Mark, Save, Step } from '../types'
-import { checksIn, covers, withNamed } from './checks'
+import { checksIn, covers, isAbout, withNamed } from './checks'
 import type { Move, Verdict } from './checks'
 
 export const EMPTY: Board = {
@@ -100,6 +100,10 @@ export const withOpen = (board: Board, now: number): Board => {
   if (step) return { ...board, marks: { ...board.marks, [step.id]: { ...board.marks[step.id], openAt: now } } }
   return stepsOf(board).some(s => s.claim === 'todo') ? { ...board, looseAt: now } : board
 }
+
+/** Notes changed: that needs no check, unless the current step names one that looks at them. */
+export const withNotes = (board: Board, paths: string[], now: number): Board =>
+  currentOf(board)?.checks.some(check => paths.some(path => isAbout(check, path))) ? withOpen(board, now) : board
 
 /** Takes in Claude's new list. A step that was reworded keeps its clock and what it still has to prove. */
 export const withTasks = (board: Board, tasks: Step[]): Board => {

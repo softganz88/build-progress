@@ -67,6 +67,17 @@ export const withNamed = (command: string, checks: string[]): string => {
   return named === text ? command : named
 }
 
+/** Whether a check looks at this file: it names the file, its folder or all files like it. "." is only a search's, as in `grep -r … .`. */
+export const isAbout = (check: string, path: string): boolean =>
+  (!isCheckCommand(check) && /\s\.\/?(?=\s|$)/.test(check)) ||
+  (check.match(/[\w./*~-]+/g) ?? [])
+    .map(word => word.replace(/^(\.{1,2}\/)+|\/$/g, ''))
+    .some(word => {
+      const [start = '', end] = [word.split('*')[0], word.split('*').at(-1)]
+      if (word.includes('*')) return /[^*]/.test(word) && path.startsWith(start) && path.endsWith(end ?? '')
+      return `/${path}`.endsWith(`/${word}`) || (word !== '' && path.startsWith(`${word}/`)) || (/^[/~]/.test(word) && word.endsWith(`/${path}`))
+    })
+
 /** Checks of one kind stand in for each other, if one tool runs them; a script file stands only for itself. */
 const kindOf = (runner: string): string =>
   /\.(sh|py|m?js|ts)$/.test(runner) ? runner
@@ -485,13 +496,13 @@ export const endOf = (text: string): { id: string; file: string; code: number | 
 
 const isNotes = (path: string): boolean => /\.(md|log|txt)$/.test(path)
 
-/** Whether a part of a command is a `sed -i` on more than notes. */
+/** The files that a part of a command changes with `sed -i`. */
 const sedFiles = (part: string): string[] => {
   if (!/\bsed\s+(-\w+\s+)*-i/.test(part)) return []
   const words = (part.match(/"(?:\\.|[^"\\])*"|'[^']*'|\S+/g) ?? []).map(unquoted).filter(word => !word.startsWith('-'))
   // `sed`, its script, then the files.
   const files = words.slice(words.indexOf('sed') + 2, words.findIndex(word => word.startsWith('#')) >>> 0)
-  return files.length === 0 ? [UNNAMED] : files.filter(file => !isNotes(file))
+  return files.length === 0 ? [UNNAMED] : files
 }
 
 /** The command with its own variables for scratch folders filled in: `S=/tmp/x; echo 1 > $S/a`. */
@@ -501,9 +512,11 @@ const withTmp = (command: string): string =>
     command,
   )
 
+const isOutside = (path: string, root = ''): boolean =>
+  /^\/dev\b/.test(path) || (/^\/tmp\b/.test(path) && (root === '' || !path.startsWith(`${root}/`)))
+
 /** Whether a file is no code of the project: notes, or a file in a scratch folder. */
-export const isElsewhere = (path: string, root = ''): boolean =>
-  isNotes(path) || /^\/dev\b/.test(path) || (/^\/tmp\b/.test(path) && (root === '' || !path.startsWith(`${root}/`)))
+export const isElsewhere = (path: string, root = ''): boolean => isNotes(path) || isOutside(path, root)
 
 type Script = { text: string; args?: string; before?: string }
 
@@ -532,7 +545,7 @@ const PY_WRITES =
  * Whether a Python script writes to project files. Where the file it writes is not plain to see,
  * it may be any path that the script or its arguments name; with none, it counts as the project's.
  */
-const scriptFiles = ({ text, args = '', before = '' }: Script, root = '', cwd = ''): string[] => {
+const scriptFiles = ({ text, args = '', before = '' }: Script, root = '', cwd = '', isLeftOut = isElsewhere): string[] => {
   const targets = [...text.matchAll(PY_WRITES)].map(([, opened, written]) => (opened ?? written ?? '').trim())
   if (targets.length === 0) return []
 
@@ -555,25 +568,29 @@ const scriptFiles = ({ text, args = '', before = '' }: Script, root = '', cwd = 
 
   const folder = [...before.matchAll(/(?:^|[\s;&(])cd\s+["']?([^\s"';&|]+)/g)].at(-1)?.[1] ?? ''
   if (paths.length === 0) return [UNNAMED]
-  const own = paths.filter(path => !isElsewhere(/^[/~$]/.test(path) ? path : `${folder}/${path}`, root))
+  const own = paths.filter(path => !isLeftOut(/^[/~$]/.test(path) ? path : `${folder}/${path}`, root))
   return own.map(path => inFolder(path, foldersOf(`${before}; `, cwd, root).at(-1) ?? '', root))
 }
 
 export const scriptWrites = (script: Script, root = ''): boolean => scriptFiles(script, root).length > 0
 
 /** The project files that a shell command writes, as far as it names them; "new:" is before one that may be new. */
-export const filesWritten = (command: string, root = '', cwd = root): string[] => {
+export const filesWritten = (command: string, root = '', cwd = root, isLeftOut = isElsewhere): string[] => {
   const folders = foldersOf(command, cwd, root)
   return [
     ...(/\b(git\s+apply|patch\s+-p)\b/.test(bare(command)) ? [UNNAMED] : []),
     ...shellParts(command).flatMap((part, i) => {
       const whole = (path: string) => inFolder(path, folders[i] ?? '', root)
-      const targets = [...part.matchAll(/(?:^|[^\d&>=-])(>{1,2})\s*["']?([^\s"'&;|>]+)/g)].filter(([, , target = '']) => !isElsewhere(target, root))
-      return [...sedFiles(part).map(whole), ...targets.map(([, arrow, target = '']) => (arrow === '>' ? 'new:' : '') + whole(target))]
+      const targets = [...part.matchAll(/(?:^|[^\d&>=-])(>{1,2})\s*["']?([^\s"'&;|>]+)/g)].filter(([, , target = '']) => !isLeftOut(target, root))
+      return [...sedFiles(part).filter(file => !isNotes(file) || !isLeftOut(file, root)).map(whole), ...targets.map(([, arrow, target = '']) => (arrow === '>' ? 'new:' : '') + whole(target))]
     }),
-    ...scriptsIn(withTmp(command)).flatMap(script => scriptFiles(script, root, cwd)),
+    ...scriptsIn(withTmp(command)).flatMap(script => scriptFiles(script, root, cwd, isLeftOut)),
   ]
 }
+
+/** The notes among the files that a shell command writes. */
+export const notesWritten = (command: string, root = '', cwd = root): string[] =>
+  filesWritten(command, root, cwd, isOutside).map(file => file.replace(/^new:/, '')).filter(isNotes)
 
 /** Whether a shell command writes to project files. */
 export const writesFiles = (command: string, root = ''): boolean => filesWritten(command, root).length > 0

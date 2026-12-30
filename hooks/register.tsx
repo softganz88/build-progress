@@ -16,6 +16,7 @@ import {
   withFile,
   withMended,
   withMoves,
+  withNotes,
   withOpen,
   withPass,
   withRunning,
@@ -23,7 +24,7 @@ import {
   withWrites,
 } from './board'
 import type { Row, Shown } from './board'
-import { endOf, failedTests, filesWritten, formatsIn, isCheckCommand, movesIn, scriptWrites, verdictOf, verdictOfEnded, withNamed, writesFiles } from './checks'
+import { endOf, failedTests, filesWritten, formatsIn, isCheckCommand, movesIn, notesWritten, scriptWrites, verdictOf, verdictOfEnded, withNamed, writesFiles } from './checks'
 import { bigNumber, cellTrack, icon, track } from './draw'
 import { parseProgress } from './parse'
 import { sampleBoard } from './sample'
@@ -213,14 +214,20 @@ export const register: Register = on => {
     const command = e.tool === 'Bash' && typeof args.command === 'string' ? args.command : ''
     const path = String(args.file_path ?? args.notebook_path ?? '')
     const root = await $.session.root()
+    const isFileTool = /^(Edit|Write|MultiEdit|NotebookEdit)$/.test(e.tool)
     const isFileEdit =
-      /^(Edit|Write|MultiEdit|NotebookEdit)$/.test(e.tool) &&
+      isFileTool &&
       (path.startsWith('/tmp/') && !path.startsWith(`${root}/`)
         ? // A script saved there may be one that changes the project.
           path.endsWith('.py') && scriptWrites({ text: String(args.content ?? args.new_string ?? '') }, root)
         : !/\.md$/i.test(path))
     // A command that ended with an error did run, and may have written files first.
-    const isEdit = isFileEdit ? !isError : (!isError || /^\s*Exit code \d/.test(ran.text ?? '')) && writesFiles(command, root)
+    const hasRun = !isError || (!isFileTool && /^\s*Exit code \d/.test(ran.text ?? ''))
+    const isEdit = hasRun && (isFileEdit || writesFiles(command, root))
+    const notes = (!hasRun ? [] : isFileTool ? [path] : notesWritten(command, root, cwd))
+      .map(file => (file.startsWith(`${root}/`) ? file.slice(root.length + 1) : file))
+      // Marking a step done changes the progress file itself.
+      .filter(file => !FILES.includes(file))
     const now = await $.clock.now()
 
     await change($, before => {
@@ -234,6 +241,7 @@ export const register: Register = on => {
         const isNew = (ran.result as { type?: string } | undefined)?.type === 'create'
         b = withWrites(withOpen(b, now), isFileEdit ? [isNew ? `new:${path}` : path] : filesWritten(command, root, cwd))
       }
+      b = withNotes(b, notes, now)
       const formats = isError ? [] : formatsIn(command)
       if (formats.length > 0) b = withMended(b, formats)
       // One command can write and then check: the check counts after the write.
