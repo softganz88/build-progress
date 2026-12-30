@@ -10,14 +10,16 @@ import {
   settle,
   tasksAfter,
   withDoing,
+  withEnded,
   withFailure,
   withFile,
   withOpen,
   withPass,
+  withRunning,
   withTasks,
 } from './board'
 import type { Row, Shown } from './board'
-import { failedTests, isCheckCommand, verdictOf, writesFiles } from './checks'
+import { endOf, failedTests, isCheckCommand, verdictOf, verdictOfEnded, writesFiles } from './checks'
 import { bigNumber, cellTrack, icon, track } from './draw'
 import { parseProgress } from './parse'
 import { sampleBoard } from './sample'
@@ -33,7 +35,7 @@ const mode = atom({ plugin: 'build-progress', key: 'mode' } as const, { kind: 'l
 const clock = atom({ plugin: 'build-progress', key: 'now' } as const, 0)
 const opened = atom({ plugin: 'build-progress', key: 'opened' } as const, [])
 
-const GLYPH: Record<Shown, string> = { done: '✓', current: '◉', failed: '✕', unchecked: '◉', todo: '○', blocked: '!' }
+const GLYPH: Record<Shown, string> = { done: '✓', current: '◉', failed: '✕', unchecked: '○', todo: '○', blocked: '!' }
 // Theme keys, so that light and dark both hold. The terminal's planMode is its teal.
 const CELL: Record<Shown, string> = {
   done: 'planMode',
@@ -68,12 +70,12 @@ const isRunning = (row: Row) => row.shown === 'current' || row.shown === 'failed
 
 const timeOf = (row: Row, now: number): string => {
   if (row.shown === 'done') return totalOf([row])
-  return isRunning(row) && row.mark.startedAt !== undefined ? span(now - row.mark.startedAt) : ''
+  return isRunning(row) && row.mark.startedAt !== undefined ? span((row.mark.claimedAt ?? now) - row.mark.startedAt) : ''
 }
 
 const noteOf = (row: Row, b: Board): string | undefined => {
   if (row.shown === 'blocked') return row.note ?? 'Blocked'
-  if (row.shown === 'unchecked') return 'Waiting for its check to pass'
+  if (row.shown === 'unchecked') return 'Done, but no passing check seen'
   if (row.shown === 'current') return row.mark.doing
   if (row.shown !== 'failed') return undefined
   if (row.note !== undefined) return row.note
@@ -167,7 +169,7 @@ export const register: Register = on => {
       if (kind === 'live' && ticks % 2 === 0) await readFiles($).catch(() => undefined)
       const isTiming =
         kind === 'sample' ||
-        rowsOf(b).some(row => row.mark.startedAt !== undefined && isRunning(row))
+        rowsOf(b).some(row => row.mark.startedAt !== undefined && row.mark.claimedAt === undefined && isRunning(row))
       if (!isTiming) return
       const now = await $.clock.now()
       await update($, clock, () => now)
@@ -202,9 +204,10 @@ export const register: Register = on => {
     const isError = ran.isError === true
     const command = e.tool === 'Bash' && typeof args.command === 'string' ? args.command : ''
     const path = String(args.file_path ?? args.notebook_path ?? '')
+    const isScratch = path.startsWith('/tmp/') && !path.startsWith(`${await $.session.root()}/`)
     const isEdit =
       !isError &&
-      ((/^(Edit|Write|MultiEdit|NotebookEdit)$/.test(e.tool) && !/\.md$/i.test(path)) || writesFiles(command))
+      ((/^(Edit|Write|MultiEdit|NotebookEdit)$/.test(e.tool) && !isScratch && !/\.md$/i.test(path)) || writesFiles(command))
     const now = await $.clock.now()
 
     await change($, before => {
@@ -216,6 +219,8 @@ export const register: Register = on => {
         if (verdict === 'passed') b = withPass(b, command, now + 1)
         else if (verdict === 'failed') b = withFailure(b, command, failedTests(ran.text ?? ''), now + 1)
         else b = withOpen(b, now)
+        const id = (ran.result as { backgroundTaskId?: string } | undefined)?.backgroundTaskId
+        if (id !== undefined) b = withRunning(b, id, command, now + 1)
       }
       const isMain = args.agentId === undefined
       const tasks = isMain && !isError ? tasksAfter(b.tasks, e.tool, args, ran.result) : null
@@ -225,6 +230,18 @@ export const register: Register = on => {
     await update($, clock, () => now)
 
     return ran
+  })
+
+  // The result of a check in the background comes later, as a notification.
+  on('prompt.submit', async ($, e, next) => {
+    const end = e.origin.kind === 'task-notification' ? endOf(e.text) : null
+    const check = end ? (await read($, board)).running?.[end.id] : undefined
+    if (end && check) {
+      const output = await $.fs.read(end.file).catch(() => '')
+      const [verdict, now] = [verdictOfEnded(check.command, end.code, output), await $.clock.now()]
+      await change($, b => settle(withEnded(b, end.id, verdict, failedTests(output)), now, false))
+    }
+    return next(e)
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {

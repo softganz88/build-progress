@@ -13,7 +13,7 @@ const NOW = `<circle cx="10" cy="10" r="6.5" ${line('now', 1.6)}/><circle cx="10
 const ICON: Record<Shown, string> = {
   done: `<path d="M5 10.5l3.4 3.4L15 7" ${line('ok', 1.8)}/>`,
   current: NOW,
-  unchecked: NOW,
+  unchecked: `<circle cx="10" cy="10" r="6" ${line('ok', 1.8)}/>`,
   todo: `<circle cx="10" cy="10" r="6" ${line('open', 1.5)}/>`,
   failed: `<path d="M6 6l8 8M14 6l-8 8" ${line('bad', 1.8)}/>`,
   blocked: `<circle cx="10" cy="10" r="6.5" ${line('bad', 1.6)}/><path d="M10 6.8v3.8M10 13v.1" ${line('bad', 1.7)}/>`,

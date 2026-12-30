@@ -20,6 +20,8 @@ export type Mark = {
   startedAt?: number
   /** Its last file change, or check without a known result: it is done only with a check passed after this. */
   openAt?: number
+  /** When its source called it done: its clock stops there, whether or not its check has passed. */
+  claimedAt?: number
   doneAt?: number
   doing?: string
 }
@@ -33,6 +35,8 @@ export type Board = {
   /** As a step's `openAt`, for work done while no step was in progress. */
   looseAt: number
   passes: { command: string; at: number }[]
+  /** Checks still running in the background, by task id, with when they started. */
+  running?: Record<string, { command: string; at: number }>
   /** The checks that failed and have not passed since. */
   failing: string[]
   /** When the last check failed; 0 once none is failing. */

@@ -1,5 +1,6 @@
 import type { Board, Claim, Mark, Step } from '../types'
 import { checksIn, covers } from './checks'
+import type { Verdict } from './checks'
 
 export const EMPTY: Board = {
   tasks: [],
@@ -45,7 +46,7 @@ const isChecked = (board: Board, step: Step, mark: Mark): boolean => {
   if (board.failedAt > 0 && board.failedAt >= began) return false
   const since = Math.max(mark.openAt ?? 0, board.looseAt >= began ? board.looseAt : 0)
   if (step.checks.length > 0) {
-    return step.checks.every(check => board.passes.some(p => p.at > since && same(p.command, check)))
+    return step.checks.every(check => board.passes.some(p => p.at > since && same(p.command, checksIn(check).join('; '))))
   }
   return since === 0 || board.passes.some(p => p.at > since)
 }
@@ -65,9 +66,13 @@ export const settle = (board: Board, now: number, isWorking: boolean): Board => 
   for (const step of stepsOf(board)) {
     const mark = marks[step.id] ?? {}
     if (step.claim === 'done') {
-      if (mark.doneAt === undefined && isChecked(board, step, mark)) marks[step.id] = { ...mark, doneAt: now }
+      const claimedAt = mark.claimedAt ?? now
+      if (mark.doneAt === undefined)
+        marks[step.id] = { ...mark, claimedAt, doneAt: isChecked(board, step, mark) ? claimedAt : undefined }
     } else if (mark.doneAt !== undefined) {
       marks[step.id] = { startedAt: step === current ? now : undefined }
+    } else if (mark.claimedAt !== undefined) {
+      marks[step.id] = { ...mark, claimedAt: undefined }
     } else if (isWorking && (step === current || step.claim === 'current') && mark.startedAt === undefined) {
       marks[step.id] = { ...mark, startedAt: now }
     }
@@ -118,13 +123,14 @@ export const withDoing = (board: Board, doing: string): Board => {
 }
 
 export const withPass = (board: Board, command: string, now: number): Board => {
-  const passed = checksIn(command)
+  // One that ran in the background may have started before the last failure: then it mends nothing.
+  const passed = now < board.failedAt ? [] : checksIn(command)
   const failing = board.failing.filter(failed => !passed.some(check => covers(check, failed)))
   return {
     ...board,
     failing,
     ...(failing.length === 0 && { failedAt: 0, failures: 0, failedTests: 0 }),
-    passes: [...board.passes, { command: passed.join('; '), at: now }].slice(-40),
+    passes: [...board.passes, { command: checksIn(command).join('; '), at: now }].slice(-40),
   }
 }
 
@@ -138,6 +144,23 @@ export const withFailure = (board: Board, command: string, failedTests: number, 
     failures: isSameStep ? board.failures + 1 : 1,
     failedTests,
   }
+}
+
+export const withRunning = (board: Board, id: string, command: string, at: number): Board => ({
+  ...board,
+  running: { ...board.running, [id]: { command, at } },
+})
+
+/** A check in the background has ended. It says something about the files as they were when it started. */
+export const withEnded = (board: Board, id: string, verdict: Verdict, failedTests: number): Board => {
+  const { [id]: check, ...running } = board.running ?? {}
+  if (!check) return board
+  const next = { ...board, running }
+  return (
+    verdict === 'passed' ? withPass(next, check.command, check.at)
+    : verdict === 'failed' ? withFailure(next, check.command, failedTests, check.at)
+    : next
+  )
 }
 
 export const rowsOf = (board: Board): Row[] => {

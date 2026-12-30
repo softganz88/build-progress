@@ -9,7 +9,7 @@ const RUNNERS = [
   /^(make|just|task|ninja)\s+(.*\s)?(test|check|lint|build|all|verify)\b/,
   /^(ctest|cmake\s+--build|(\.\/)?gradlew?\s+.*(test|check|build)|mvn\s+.*(test|verify|package)|dotnet\s+(test|build)|shellcheck)\b/,
   /^claude\s+plugin\s+(test|validate)\b/,
-  /^((ba|z)?sh|python3?|node)?\s*[\w./-]*(test|check|verify|gate)[\w-]*\.(sh|py|m?js|ts)\b/,
+  /^((ba|z)?sh|python3?|node)?\s*[\w./~${}-]*(test|check|verify|gate)[\w-]*\.(sh|py|m?js|ts)\b/,
 ]
 
 /** The command without what it only quotes: heredoc bodies, and separators inside quotes. */
@@ -18,10 +18,13 @@ const bare = (command: string): string =>
     .replace(/<<-?\s*(['"]?)(\w+)\1([^\n]*)\n(?:[\s\S]*?\n)??[ \t]*\2(?=\n|$)/g, '$3')
     .replace(/"(?:\\.|[^"\\])*"|'[^']*'/g, quoted => quoted.replace(/[;&|<>\n]/g, ' '))
 
+/** A quoted word without spaces is the same word without its quotes: `sh "/a/check.sh"`. */
+const unquoted = (text: string): string => text.replace(/(["'])([^\s"']+)\1/g, '$2')
+
 type Check = { run: string; runner: string }
 
 const checkOf = (part: string): Check | null => {
-  const run = part.trim().replace(/^((env|time|timeout\s+\S+|xvfb-run(\s+-\S+)*)\s+|\w+=\S*\s+)+/, '')
+  const run = unquoted(part).trim().replace(/^((env|time|timeout\s+\S+|xvfb-run(\s+-\S+)*)\s+|\w+=\S*\s+)+/, '')
   const runner = RUNNERS.map(r => r.exec(run)?.[0]).find(Boolean)
   return runner === undefined ? null : { run: run.replace(/\s*\d?>.*$/, ''), runner }
 }
@@ -44,7 +47,27 @@ const kindOf = (runner: string): string =>
 
 /** What a check is pointed at: files, packages, names. None means all of it. */
 const targetsOf = ({ run, runner }: Check): string[] =>
-  run.slice(runner.length).split(/\s+/).filter(word => word !== '' && word !== 'run' && !word.startsWith('-'))
+  run
+    .slice(runner.length)
+    // Lint levels, such as `-D warnings`.
+    .replace(/\s-[DWAF]\s+\S+/g, '')
+    .split(/\s+/)
+    .filter(word => word !== '' && word !== 'run' && !word.startsWith('-'))
+
+const DEPTH: Record<string, number> = { types: 1, lint: 1, build: 2, test: 3 }
+
+/** With cargo and go, all of the tests also build, and a build also checks the types: it shows that those are mended. */
+const compiles = (p: Check, f: Check): boolean => {
+  const tool = /^(cargo|go)\s(?!.*\bfmt\b)/.exec(p.runner)?.[1]
+  const [passed, failed] = [kindOf(p.runner), kindOf(f.runner)]
+  return (
+    tool !== undefined &&
+    f.runner.startsWith(`${tool} `) &&
+    /^(build|types)$/.test(failed) &&
+    (DEPTH[passed] ?? 0) >= (DEPTH[failed] ?? 0) &&
+    !/\s(--(lib|bins?|tests?|examples?|doc|package|exclude|no-run)|-p)\b/.test(p.run)
+  )
+}
 
 /** Whether `passed` shows that `failed` is mended: the same check, or one of its kind that covers it. */
 export const covers = (passed: string, failed: string): boolean => {
@@ -52,32 +75,51 @@ export const covers = (passed: string, failed: string): boolean => {
   if (passed === failed || !p || !f) return passed === failed
   const [kind, targets, wanted] = [kindOf(p.runner), targetsOf(p), targetsOf(f)]
   return (
-    (kind === 'all' || kind === kindOf(f.runner)) &&
+    (kind === 'all' || kind === kindOf(f.runner) || compiles(p, f)) &&
     (targets.length === 0 || (wanted.length > 0 && wanted.every(target => targets.includes(target))))
   )
 }
+
+/** A count after its word: "failures=2", "passed 460 failed 3". */
+const FAILED_LABEL = /\b(?:failed|failures?)[=:][ \t]*([1-9]\d*)|\bpass(?:ed)?[ \t]+\d+\W+fail(?:ed|ures)?[ \t]+([1-9]\d*)/
 
 /**
  * Failures a zero exit can hide (`pnpm test | tail`, `cargo test || true`).
  */
 export const looksFailed = (output: string): boolean =>
-  /\b[1-9]\d*\s+(tests?\s+)?(failed|failing|failures?|errors?)\b|^\s*(FAIL|FAILED)\b|^error(\[\w+\])?:|test result: FAILED|error TS\d+|ELIFECYCLE|npm ERR!|^not ok\b|^\W*fail [1-9]\d*\s*$|\bexit(ed)?( code| status)?[:= ]+[1-9]\d*\b/m.test(output)
+  FAILED_LABEL.test(output) ||
+  /(?<!=|\bpass(ed)?[ \t]+)\b[1-9]\d*[ \t]+((tests?|checks?)[ \t]+)?(failed|failing|failures?|errors?)\b(?![ \t]*\[\])|^\s*(FAIL|FAILED)\b|^error(\[\w+\])?:|test result: FAILED|error TS\d+|ELIFECYCLE|npm ERR!|^not ok\b|^\w+: FAIL\b|^\W*fail [1-9]\d*\s*$|^\s*[1-9]\d* fail$|^\(fail\)|\bexit(ed)?( code| status)?[:= ]+[1-9]\d*\b(?!;[ \t]*\})/m.test(output)
 
 /** How many tests a check's output says failed; 0 when it does not say. */
 export const failedTests = (output: string): number => {
   const said =
-    /\b(\d+)\s+(?:tests?\s+)?(?:failed|failing)\b/i.exec(output) ?? /^\W*fail\s+(\d+)\s*$/m.exec(output)
-  return Number(said?.[1] ?? 0)
+    FAILED_LABEL.exec(output) ?? /\b(\d+)\s+(?:tests?\s+)?(?:failed|failing)\b/i.exec(output) ?? /^\W*fail\s+(\d+)\s*$/m.exec(output)
+  return Number(said?.[1] ?? said?.[2] ?? 0)
 }
 
 const looksPassed = (output: string): boolean =>
-  /\b0\s+(tests?\s+)?(failed|failing|failures?|errors?)\b|\bfail(ed|ures)?:?\s+0\b|\b[1-9]\d*\s+(tests?\s+)?(passed|passing)\b|test result: ok|^ok\b|^OK\b|\bexit(ed)?( code| status)?[:= ]+0\b/m.test(output)
+  /\b0\s+(tests?\s+)?(failed|failing|failures?|errors?)\b|\bfail(ed|ures)?:?\s+0\b|\b[1-9]\d*\s+(tests?\s+)?(passed|passing)\b|test result: ok|^ok\b|^OK\b|^\w+: PASS\b|^\w+ PASS$/m.test(output)
+
+/** The command's parts, with the separators between them. */
+const partsOf = (command: string): string[] => bare(command).split(/(&&|\|\||[;\n|])/)
+
+/** The exit codes a command prints for its checks itself (`npm test > log; echo "test=$?"`); null for one it does not. */
+const printedExits = (command: string, output: string): (number | null)[] => {
+  const parts = partsOf(command)
+  return parts.flatMap((part, i) => {
+    if (i % 2 === 1 || checkOf(part) === null) return []
+    // After a pipe, `$?` is not the check's.
+    const echo = /^[;\n]$/.test(parts[i + 1] ?? '') ? /([\w-]+)([=: ]+)\$\?/.exec(parts[i + 2] ?? '') : null
+    const said = echo && new RegExp(`(?<![\\w-])${echo[1]}${echo[2]}(\\d+)\\b`).exec(output)
+    return said ? Number(said[1]) : null
+  })
+}
 
 /** Whether something after the check hides its exit code (`| tail`, `; echo`, `|| true`, `&`). */
 const isExitHidden = (command: string): boolean => {
   const shell = bare(command)
   if (/(?<![&>])&(?![&>\d])/.test(shell)) return true
-  const parts = shell.split(/(&&|\|\||[;\n|])/)
+  const parts = partsOf(command)
   const first = parts.findIndex((part, i) => i % 2 === 0 && checkOf(part) !== null)
   return parts.some((by, i) => {
     const then = (parts[i + 1] ?? '').trim()
@@ -87,6 +129,12 @@ const isExitHidden = (command: string): boolean => {
   })
 }
 
+/** Whether an error at the end is more likely that of a command which only looks around or tidies up. */
+const endsHarmlessly = (command: string): boolean =>
+  /^(ls|e?grep|rg|cat|cmp|diff|find|git|kill|pkill|pgrep|rm|test|\[)\s/.test(
+    partsOf(command).filter(part => part.trim() !== '').at(-1)?.trim() ?? '',
+  )
+
 /** A type check or lint has something to say only when it fails: nothing, through `head` or `tail`, is a pass. */
 const isSilentPass = (command: string, output: string): boolean =>
   /^\s*(\(.*no output\))?\s*$/i.test(output) &&
@@ -94,22 +142,74 @@ const isSilentPass = (command: string, output: string): boolean =>
   !/>(?!&)/.test(command) &&
   checksIn(command).every(check => /^(types|lint)$/.test(kindOf(checkOf(check)?.runner ?? '')))
 
+/** Cargo ends a build, a type check or a lint with "Finished" only when it succeeded: one for each. */
+const isFinished = (command: string, output: string): boolean => {
+  const checks = checksIn(command)
+  return (
+    checks.length > 0 &&
+    checks.every(check => /^cargo\s(?!.*\bfmt\b)/.test(check) && kindOf(checkOf(check)?.runner ?? '') !== 'test') &&
+    (output.match(/^\s*Finished `/gm)?.length ?? 0) >= checks.length
+  )
+}
+
 export type Verdict = 'passed' | 'failed' | 'unknown'
 
 /** What a check's run shows. Unknown is never a pass: it did not run, has not ended, or its result is hidden. */
 export const verdictOf = (command: string, ran: { text?: string; isError?: true; result?: unknown }): Verdict => {
   const output = ran.text ?? ''
   // An error without an exit code is a refused or stopped call, not a failed check.
-  if (ran.isError) return /^\s*Exit code \d/.test(output) ? 'failed' : 'unknown'
+  if (ran.isError && !/^\s*Exit code \d/.test(output)) return 'unknown'
+  if (/\bnothing (was checked|to compare against)\b/.test(output)) return 'unknown'
   // Started in the background, or moved there when it took too long.
   if ((ran.result as { backgroundTaskId?: string } | undefined)?.backgroundTaskId !== undefined) return 'unknown'
-  if (looksFailed(output)) return 'failed'
-  return !isExitHidden(command) || looksPassed(output) || isSilentPass(command, output) ? 'passed' : 'unknown'
+  const isHidden = isExitHidden(command)
+  if (ran.isError && !(isHidden && endsHarmlessly(command))) return 'failed'
+  const exits = printedExits(command, output)
+  if (looksFailed(output) || exits.some(code => code !== null && code !== 0)) return 'failed'
+  const isPassed =
+    !isHidden ||
+    looksPassed(output) ||
+    isSilentPass(command, output) ||
+    isFinished(command, output) ||
+    (exits.length > 0 && exits.every(code => code === 0))
+  return isPassed ? 'passed' : 'unknown'
 }
+
+/** What a finished background command shows, from its exit code (null: it was stopped) and output. */
+export const verdictOfEnded = (command: string, code: number | null, output: string): Verdict =>
+  code === null ? 'unknown'
+  : code === 0 ? verdictOf(command, { text: output })
+  : verdictOf(command, { text: `Exit code ${code}\n${output}`, isError: true })
+
+/** Which background command a task notification says has ended, and how; null when it is about none. */
+export const endOf = (text: string): { id: string; file: string; code: number | null } | null => {
+  const [id, file] = ['task-id', 'output-file'].map(tag => new RegExp(`<${tag}>([^<]+)</${tag}>`).exec(text)?.[1])
+  const code = /<summary>.*\bexit code (\d+)\)?<\/summary>/s.exec(text)?.[1]
+  return id && file ? { id, file, code: code === undefined ? null : Number(code) } : null
+}
+
+const isNotes = (path: string): boolean => /\.(md|log|txt)$/.test(path)
+
+/** Whether a part of a command is a `sed -i` on more than notes. */
+const isSedEdit = (part: string): boolean => {
+  if (!/\bsed\s+(-\w+\s+)*-i/.test(part)) return false
+  const words = (part.match(/"(?:\\.|[^"\\])*"|'[^']*'|\S+/g) ?? []).map(unquoted).filter(word => !word.startsWith('-'))
+  // `sed`, its script, then the files.
+  const files = words.slice(2)
+  return files.length === 0 || !files.every(isNotes)
+}
+
+/** The command with its own variables for scratch folders filled in: `S=/tmp/x; echo 1 > $S/a`. */
+const withTmp = (command: string): string =>
+  [...command.matchAll(/(?:^|[\s;&(])(\w+)=["']?(\/tmp\/[^\s"';&]*)/g)].reduce(
+    (text, [, name = '', path = '']) => text.replace(new RegExp(`\\$(?:${name}\\b|\\{${name}\\})`, 'g'), () => path),
+    command,
+  )
 
 /** Whether a shell command writes to project files. */
 export const writesFiles = (command: string): boolean =>
-  /\bsed\s+(-\w+\s+)*-i|\b(git\s+apply|patch\s+-p)\b/.test(bare(command)) ||
-  [...bare(command).matchAll(/(?:^|[^\d&>=-])>{1,2}\s*["']?([^\s"'&;|>]+)/g)].some(
-    ([, target = '']) => !/^(\/dev|\/tmp|&)|\.(md|log|txt)$/.test(target),
+  /\b(git\s+apply|patch\s+-p)\b/.test(bare(command)) ||
+  bare(command).split(/&&|\|\||[;\n|]/).some(isSedEdit) ||
+  [...withTmp(bare(command)).matchAll(/(?:^|[^\d&>=-])>{1,2}\s*["']?([^\s"'&;|>]+)/g)].some(
+    ([, target = '']) => !/^(\/dev|\/tmp|&)/.test(target) && !isNotes(target),
   )

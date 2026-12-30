@@ -1,7 +1,7 @@
 import { describe, expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { failedTests, isCheckCommand, looksFailed, writesFiles } from '../hooks/checks'
+import { covers, failedTests, isCheckCommand, looksFailed, verdictOf, writesFiles } from '../hooks/checks'
 import { cellTrack, track } from '../hooks/draw'
 import { parseProgress } from '../hooks/parse'
 
@@ -16,13 +16,13 @@ const pane = (bodyColumns = 46, placement: 'dock' | 'inline' | 'widget' = 'dock'
 const PLAN = 'mcp__ccd_turn__update_plan'
 
 /** Stands for the engine: files from `files`, tool answers from `answers`. */
-const engine = (on: On, files: Record<string, string> = {}, isIntroduced = true) => {
+const engine = (on: On, files: Record<string, string> = {}, isIntroduced = true, root = '/p') => {
   const clock = mock.clock(on, { now: 1_000_000 })
   const answers: Record<string, { text: string; isError?: true; takes?: number; result?: object }> = {}
   mock.store(on, isIntroduced ? { isIntroduced: true } : {})
   on('command.register', () => ({ value: { command: 'progress' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
-  on('session.root', () => ({ value: '/p' }))
+  on('session.root', () => ({ value: root }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('fs.stat', (_, e) => {
     const text = files[e.path.slice(3)]
@@ -30,6 +30,7 @@ const engine = (on: On, files: Record<string, string> = {}, isIntroduced = true)
     return { value: { kind: 'file', size: text.length, mtimeMs: text.length, isLink: false } }
   })
   on('fs.read', (_, e) => ({ value: files[e.path.slice(3)] ?? '' }))
+  on('prompt.submit', (_, e) => ({ text: e.text }))
   let id = 0
   on('tool.call', async (_, e) => {
     const said = answers[String((e as { command?: string }).command)] ?? { text: '' }
@@ -128,7 +129,7 @@ test('a step that changed files is done only once a check passes after it', asyn
   await clock.advance(1000)
   await call($, PLAN, { advance: true })
   expect(await count()).toBe('1 of 3')
-  expect(await has(/Waiting for its check/)).toBe(true)
+  expect(await has(/no passing check seen/)).toBe(true)
 
   await call($, 'Bash', { command: 'pnpm test' })
   expect(await count()).toBe('1 of 3')
@@ -511,4 +512,181 @@ test('off the terminal a long plan folds its earlier finished steps, so the curr
   expect(await words()).toContain('Step 1')
   expect((await words()).some(text => /^Earlier/.test(text))).toBe(false)
   await ui.unmount()
+})
+
+/** Says that a command in the background has ended, as the engine does. */
+const ended = ($: any, id: string, how: string) =>
+  $.prompt.submit({
+    text: `<task-notification>\n<task-id>${id}</task-id>\n<output-file>/p/${id}.output</output-file>\n<status>x</status>\n<summary>Background command "Test" ${how}</summary>\n</task-notification>`,
+    origin: { kind: 'task-notification' },
+    wait: false,
+  })
+const MOVED = { text: 'Command running in background with ID: b1', result: { backgroundTaskId: 'b1' } }
+
+describe('a finished build shows as finished', () => {
+  const VERIFY = 'sh "/home/me/.claude/skills/verify/check.sh"'
+  const after = async ($: any, on: On, calls: [string, object?][], answers = {}) => (await played($, on, [...RUN, START_1, ...calls, DONE_1], answers)).icons
+  test('its check script has a quoted path', async ($, on) => {
+    expect(await after($, on, [EDIT, bash(VERIFY)], { [VERIFY]: { text: 'VERIFY: PASS' } })).toEqual(['done', 'todo'])
+  })
+  test('the same through tail', async ($, on) => {
+    const command = `${VERIFY} 2>&1 | tail -3`
+    expect(await after($, on, [EDIT, bash(command)], { [command]: { text: 'VERIFY: PASS' } })).toEqual(['done', 'todo'])
+  })
+  test('but not when that script says it failed', async ($, on) => {
+    const command = `${VERIFY} | tail -3`
+    const text = '  ok  npm test   exit 0\nVERIFY: FAIL (a test was deleted)'
+    expect(await after($, on, [EDIT, bash(command)], { [command]: { text } })).toEqual(['failed', 'todo'])
+  })
+  test('and a script that found nothing to check did not fail', async ($, on) => {
+    const text = 'Exit code 2\nVERIFY: FAIL (no test command found, so nothing was checked)'
+    expect(await after($, on, [EDIT, bash(VERIFY)], { [VERIFY]: { text, isError: true } })).toEqual(['unchecked', 'todo'])
+  })
+  test('sed changed only notes after the check', async () => {
+    for (const files of ['docs/RESULTS.md', 'docs/V.txt "docs/R.md"'])
+      expect([files, writesFiles(`cd /p; sed -i 's/Four fresh ones\\./Five; done > all/' ${files}; git status`)]).toEqual([files, false])
+  })
+  test('only scratch files outside the project changed after the check', async ($, on) => {
+    for (const command of ['S=/tmp/x/pad; sed s/a/b/ $S/lab.py > $S/lab5.py', 'export T="/tmp/x"\necho 1 > "${T}/a.js"'])
+      expect([command, writesFiles(command)]).toEqual([command, false])
+    for (const command of ['S=src; echo 1 > $S/a.js', 'S=/tmp/x; echo 1 > src/a.js', 'echo 1 > $S/a.js'])
+      expect([command, writesFiles(command)]).toEqual([command, true])
+    expect(await after($, on, [['Write', { file_path: '/tmp/x/lab.py' }]])).toEqual(['done', 'todo'])
+  })
+  test('but sed on code needs a check again', async () => {
+    for (const files of ['src/a.ts', 'src/a.ts README.md', 'Makefile README.md', '"src/a.ts" README.md', "-e 's/c/d/' src/a.ts"])
+      expect([files, writesFiles(`sed -i 's/a b/c/' ${files}`)]).toEqual([files, true])
+    expect(writesFiles("grep -rl a src | xargs sed -i 's/a/b/'")).toBe(true)
+  })
+})
+
+test('files of a project that is itself in /tmp do need a check', async ($, on) => {
+  engine(on, {}, true, '/tmp/app')
+  await $.session.start(START)
+  for (const [tool, args] of [...RUN, START_1, ['Write', { file_path: '/tmp/app/a.ts' }] as const, DONE_1]) await call($, tool, args)
+  const ui = await $.ui.mount({ ...pane(), surface: 'desktop' })
+  expect((await ui.findAll({ type: 'Svg' })).slice(2).map((s: any) => String(s.props.alt))).toEqual(['unchecked', 'todo'])
+  await ui.unmount()
+})
+
+describe('a check in the background', () => {
+  const run = async ($: any, on: On, then: (engine: { clock: any; answers: any }, icons: () => Promise<string[]>) => Promise<void>, files = {}) => {
+    const its = engine(on, files)
+    its.answers['npm test'] = MOVED
+    await $.session.start(START)
+    const ui = await $.ui.mount({ ...pane(), surface: 'desktop' })
+    for (const [tool, args] of [...RUN, START_1, EDIT, bash('npm test'), DONE_1]) await call($, tool, args)
+    const icons = async () => (await ui.findAll({ type: 'Svg' })).slice(2).map((s: any) => String(s.props.alt))
+    expect(await icons()).toEqual(['unchecked', 'todo'])
+    await its.clock.advance(5000)
+    await then(its, icons)
+    await ui.unmount()
+  }
+  test('counts once it has passed', async ($, on) => {
+    await run($, on, async (_, icons) => {
+      await ended($, 'b1', 'completed (exit code 0)')
+      expect(await icons()).toEqual(['done', 'todo'])
+    })
+  })
+  test('counts once it has failed', async ($, on) => {
+    await run($, on, async (_, icons) => {
+      await ended($, 'b1', 'failed with exit code 1')
+      expect(await icons()).toEqual(['failed', 'todo'])
+    })
+  })
+  test('is no pass when its output says it failed', async ($, on) => {
+    await run($, on, async (_, icons) => {
+      await ended($, 'b1', 'completed (exit code 0)')
+      expect(await icons()).toEqual(['failed', 'todo'])
+    }, { 'b1.output': '3 passed, 1 failed' })
+  })
+  test('is no pass when it was stopped, or when another task ended', async ($, on) => {
+    await run($, on, async (_, icons) => {
+      await ended($, 'b2', 'completed (exit code 0)')
+      await ended($, 'b1', 'was stopped')
+      expect(await icons()).toEqual(['unchecked', 'todo'])
+    })
+  })
+  test('says nothing about files changed since it started', async ($, on) => {
+    await run($, on, async (_, icons) => {
+      await call($, ...START_1)
+      await call($, ...EDIT)
+      await call($, ...DONE_1)
+      await ended($, 'b1', 'completed (exit code 0)')
+      expect(await icons()).toEqual(['unchecked', 'todo'])
+    })
+  })
+  test('does not mend a check that failed since it started', async ($, on) => {
+    await run($, on, async ({ answers }, icons) => {
+      answers['npm test'] = FAILS
+      await call($, ...bash('npm test'))
+      await ended($, 'b1', 'completed (exit code 0)')
+      expect(await icons()).toEqual(['failed', 'todo'])
+    })
+  })
+})
+
+test("a step's clock stops when Claude calls it done, also while its check is still open", async ($, on) => {
+  const { clock } = engine(on)
+  await $.session.start(START)
+  const ui = await $.ui.mount({ ...pane(), surface: 'desktop' })
+  const words = async () => (await ui.findAll({ type: 'Text' })).map((text: any) => String(text.text))
+  await call($, ...RUN[0]!)
+  await call($, ...START_1)
+  await call($, ...EDIT)
+  await clock.advance(60_000)
+  await call($, ...DONE_1)
+  await clock.advance(90_000)
+  expect(await words()).toContain('1:00')
+  expect(await words()).toContain('Done, but no passing check seen')
+  await call($, ...bash('npm test'))
+  expect(await words()).toContain('1:00')
+  expect(await words()).toContain('All checks passed')
+  // Taken up again, it runs on.
+  await call($, ...START_1)
+  await clock.advance(5000)
+  expect(await words()).toContain('0:05')
+  await ui.unmount()
+})
+
+describe('results as real sessions printed them', () => {
+  const verdict = (command: string, text: string, isError?: true) => verdictOf(command, { text, isError })
+  test('a count of 0 after the word is no failure, whatever number is before it', () => {
+    for (const text of ['passed 463 failed 0', 'bundleKB=152.5 coldStartMs=569 failures=0 (vitest 0, cargo 0)', 'light 1100px  scrollWidth 1100  errors []', '951782400 4102444800\ntest error::tests::codes ... ok', 'kill -0 $XVFB || { echo "Xvfb did not start"; exit 2; }'])
+      expect([text, looksFailed(text)]).toEqual([text, false])
+    for (const text of ['passed 460 failed 3', 'failures=2', '12 passed, 1 failed', '    Tests  1 failed | 37 passed (38)', 'Found 4 errors.', 'smoke exit: 124', 'perf: FAIL: too slow', '386:53  error  Bad ref', ' 54 pass\n 5 fail\n', '(fail) a step > is done [38.12ms]'])
+      expect([text, looksFailed(text)]).toEqual([text, true])
+  })
+  test('an exit code printed for the check itself counts', () => {
+    const command = 'cargo fmt --check > f.out 2>&1; echo "fmt=$?"\ncargo test > t.out 2>&1; echo "test=$?"; ls nothing'
+    expect(verdict(command, 'fmt=0\ntest=0')).toBe('passed')
+    expect(verdict(command, 'Exit code 2\nfmt=0\ntest=0\nls: cannot access', true)).toBe('passed')
+    expect(verdict(command, 'fmt=0\ntest=101')).toBe('failed')
+    expect(verdict(command, 'fmt=0')).toBe('unknown')
+  })
+  test('one printed after a pipe is not that of the check', () => {
+    expect(verdict('npm test 2>&1 | tail -1; echo "exit $?"', '# duration_ms 40\nexit 0')).toBe('unknown')
+    expect(verdict('npm test 2>&1 | tail -1; echo "exit $?"', '9 passed\nexit 0')).toBe('passed')
+  })
+  test('cargo says itself that a build has finished', () => {
+    const done = '    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1.4s'
+    expect(verdict('cargo clippy --all-targets 2>&1 | tail -1; echo "exit $?"', `${done}\nexit 0`)).toBe('passed')
+    expect(verdict('cargo build 2>&1 | tail -1; cargo clippy 2>&1 | tail -1', done)).toBe('unknown')
+    expect(verdict('cargo test 2>&1 | head -1', done)).toBe('unknown')
+  })
+  test('an error of a later command is not that of the check, one of the check is', () => {
+    expect(verdict('npm test | tail -3; ls nothing', 'Exit code 2\n9 passed\nls: cannot access', true)).toBe('passed')
+    expect(verdict('npm test | tail -1; ls nothing', 'Exit code 2\n# duration_ms 40', true)).toBe('unknown')
+    expect(verdict('npm test > t.out; npm run lint', 'Exit code 1\n', true)).toBe('failed')
+    expect(verdict('cargo build 2>&1 | grep Finished; time python3 tests/e2e.py', 'Exit code 1\n    Finished `release` profile\n14 of 16 parts passed', true)).toBe('failed')
+    expect(verdict('npm test && ls nothing', 'Exit code 1\n', true)).toBe('failed')
+  })
+  test('all of cargo test shows that the build is mended, a part of it does not', () => {
+    expect(covers('cargo test', 'cargo build --release')).toBe(true)
+    expect(covers('cargo clippy --all-targets -- -D warnings', 'cargo check')).toBe(true)
+    expect(covers('cargo test --lib', 'cargo build')).toBe(false)
+    expect(covers('cargo test foo', 'cargo build')).toBe(false)
+    expect(covers('cargo build', 'cargo test')).toBe(false)
+    expect(covers('npm test', 'npm run build')).toBe(false)
+  })
 })
