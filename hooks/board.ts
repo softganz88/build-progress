@@ -122,14 +122,16 @@ export const withDoing = (board: Board, doing: string): Board => {
   return { ...board, marks: { ...board.marks, [step.id]: { ...board.marks[step.id], doing } } }
 }
 
+/** The failures that these checks cover are mended. */
+export const withMended = (board: Board, checks: string[]): Board => {
+  const failing = board.failing.filter(failed => !checks.some(check => covers(check, failed)))
+  return { ...board, failing, ...(failing.length === 0 && { failedAt: 0, failures: 0, failedTests: 0 }) }
+}
+
 export const withPass = (board: Board, command: string, now: number): Board => {
-  // One that ran in the background may have started before the last failure: then it mends nothing.
-  const passed = now < board.failedAt ? [] : checksIn(command)
-  const failing = board.failing.filter(failed => !passed.some(check => covers(check, failed)))
   return {
-    ...board,
-    failing,
-    ...(failing.length === 0 && { failedAt: 0, failures: 0, failedTests: 0 }),
+    // One that ran in the background may have started before the last failure: then it mends nothing.
+    ...withMended(board, now < board.failedAt ? [] : checksIn(command)),
     passes: [...board.passes, { command: checksIn(command).join('; '), at: now }].slice(-40),
   }
 }

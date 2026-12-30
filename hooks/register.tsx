@@ -13,13 +13,14 @@ import {
   withEnded,
   withFailure,
   withFile,
+  withMended,
   withOpen,
   withPass,
   withRunning,
   withTasks,
 } from './board'
 import type { Row, Shown } from './board'
-import { endOf, failedTests, isCheckCommand, scriptWrites, verdictOf, verdictOfEnded, writesFiles } from './checks'
+import { endOf, failedTests, formatsIn, isCheckCommand, scriptWrites, verdictOf, verdictOfEnded, writesFiles } from './checks'
 import { bigNumber, cellTrack, icon, track } from './draw'
 import { parseProgress } from './parse'
 import { sampleBoard } from './sample'
@@ -218,6 +219,8 @@ export const register: Register = on => {
     await change($, before => {
       let b = before
       if (isEdit) b = withOpen(b, now)
+      const formats = isError ? [] : formatsIn(command)
+      if (formats.length > 0) b = withMended(b, formats)
       // One command can write and then check: the check counts after the write.
       if (isCheckCommand(command)) {
         const verdict = verdictOf(command, ran)

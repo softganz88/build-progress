@@ -39,15 +39,27 @@ export const checksIn = (command: string): string[] =>
 
 export const isCheckCommand = (command: string): boolean => checksIn(command).length > 0
 
-/** Checks of one kind stand in for each other; a script file stands only for itself. */
+/** Checks of one kind stand in for each other, if one tool runs them; a script file stands only for itself. */
 const kindOf = (runner: string): string =>
   /\.(sh|py|m?js|ts)$/.test(runner) ? runner
   : /^(npm|pnpm|yarn|bun|make|just|task|ninja)\s.*\b(verify|ci|all)$/.test(runner) ? 'all'
-  : /lint|clippy|biome|ruff|prettier|fmt|shellcheck/.test(runner) ? 'lint'
+  : /\bfmt\b|prettier/.test(runner) ? 'format'
+  : /lint|clippy|biome|ruff|shellcheck/.test(runner) ? 'lint'
   : /tsc|type-?check|mypy|pyright|vet\b|svelte-check|cargo\s.*check/.test(runner) ? 'types'
   : /test|jest|mocha|playwright|e2e|tox|\bt\b/.test(runner) ? 'test'
   : /build/.test(runner) ? 'build'
   : runner
+
+/** Whose checks these are: `npm test` says nothing about `cargo test`. Undefined for make and the like, which run any. */
+const toolOf = (runner: string): string | undefined => {
+  const [word = ''] = runner.split(/\s/)
+  return (
+    /^(make|just|task|ninja)$/.test(word) ? undefined
+    : /^(cargo|go|deno|shellcheck|claude|ctest|cmake|mvn|dotnet)$|gradlew?$/.test(word) ? word
+    : /^(uv|poetry|python3?|pytest|mypy|unittest|pyright|tox|ruff)$/.test(word) ? 'python'
+    : 'node'
+  )
+}
 
 /** What a check is pointed at: files, packages, names. None means all of it. */
 const targetsOf = ({ run, runner }: Check): string[] =>
@@ -77,13 +89,22 @@ const compiles = (p: Check, f: Check): boolean => {
 const isPartOf = (target: string, all: string): boolean =>
   target === all || (target.startsWith(all) && (/(::|\/)$/.test(all) || /^(::|[./])/.test(target.slice(all.length))))
 
+/** The format checks that a command mends by writing the files: `cargo fmt` does so for `cargo fmt --check`. */
+export const formatsIn = (command: string): string[] =>
+  bare(command).split(/&&|\|\||[;\n|]/).flatMap(part => {
+    const run = unquoted(part).trim()
+    if (/^cargo\s+(\+\S+\s+)?fmt\b(?!.*--check)/.test(run)) return run.replace(/\bfmt\b/, 'fmt --check')
+    return /\bprettier\s.*--write\b/.test(run) ? run.replace('--write', '--check') : []
+  })
+
 /** Whether `passed` shows that `failed` is mended: the same check, or one of its kind that covers it. */
 export const covers = (passed: string, failed: string): boolean => {
   const [p, f] = [checkOf(passed), checkOf(failed)]
   if (passed === failed || !p || !f) return passed === failed
-  const [kind, targets, wanted] = [kindOf(p.runner), targetsOf(p), targetsOf(f)]
+  const [kind, tool, targets, wanted] = [kindOf(p.runner), toolOf(p.runner), targetsOf(p), targetsOf(f)]
+  const isAlike = kind === kindOf(f.runner) && (tool === undefined || tool === toolOf(f.runner))
   return (
-    (kind === 'all' || kind === kindOf(f.runner) || compiles(p, f)) &&
+    (kind === 'all' || isAlike || compiles(p, f)) &&
     (targets.length === 0 || (wanted.length > 0 && wanted.every(target => targets.some(all => isPartOf(target, all)))))
   )
 }
@@ -172,16 +193,19 @@ const isLastRunPassed = (command: string, output: string): boolean => {
 /** The words of a command, without its options. */
 const wordsOf = (part: string): string[] => unquoted(part).trim().split(/\s+/).filter(word => !word.startsWith('-'))
 
-/** Whether the command changes files, checks them, and puts them back: a failure is then about files that are gone. */
-const isPutBack = (command: string): boolean => {
-  const parts = partsOf(command).map(part => part.replace(/^[\s({]*((do|then|else)\s+)?/, ''))
+/** Whether a path is one of the project's own files, and not something built or a copy kept elsewhere. */
+const isOwnFile = (path: string): boolean => !isElsewhere(path) && !/(^|\/)(target|dist|build|node_modules)\//.test(path)
+
+/** Whether the command changes files, checks them, and puts them back: its result is then about files that are gone. */
+const isPutBack = (command: string, isCounted: (path: string) => boolean): boolean => {
+  const parts = partsOf(withTmp(command)).map(part => part.replace(/^[\s({]*((do|then|else)\s+)?/, ''))
   const isCheck = (part: string) => checkOf(part) !== null
   const before = parts.slice(0, parts.findIndex(isCheck))
   const after = parts.slice(parts.findLastIndex(isCheck) + 1)
   const git = (part: string, verbs: string) => new RegExp(`^git\\s+(-C\\s+\\S+\\s+)?(${verbs})\\b`).test(part)
   if (before.some(part => git(part, 'stash(?!\\s+(pop|apply|list|show|drop))')) && after.some(part => git(part, 'stash\\s+(pop|apply)')))
     return true
-  const isChanged = before.some(part => git(part, 'checkout|restore|revert|apply|show') || /^(cp|mv|patch|python3?|(sed|perl)\s+-\S*i)\b/.test(part))
+  const isChanged = before.some(part => git(part, 'checkout(?!\\s+-\\w*b)|restore|revert|apply|show') || /^(cp|mv|patch|python3?|(sed|perl)\s+-\S*i)\b/.test(part))
   const copies = before.filter(part => /^(cp|mv)\s/.test(part)).map(part => (wordsOf(part).at(-1) ?? '').replace(/\/$/, ''))
   return (
     isChanged &&
@@ -189,6 +213,7 @@ const isPutBack = (command: string): boolean => {
       part =>
         git(part, 'checkout|restore|apply\\s+(-R|--reverse)') ||
         (/^(cp|mv)\s/.test(part) &&
+          isCounted(wordsOf(part).at(-1) ?? '') &&
           wordsOf(part)
             .slice(1, -1)
             .some(from => /\b(bak|orig|good|keep|saved?|backup)\b/i.test(from) || copies.some(to => from === to || from.startsWith(`${to}/`)))),
@@ -222,7 +247,7 @@ const isSilentPass = (command: string, output: string): boolean =>
   /^\s*(\(.*no output\))?\s*$/i.test(output) &&
   /^[^|;\n]*\|\s*(head|tail|cat)\b[^|;&\n]*$/.test(command.trim()) &&
   !/>(?!&)/.test(command) &&
-  checksIn(command).every(check => /^(types|lint)$/.test(kindOf(checkOf(check)?.runner ?? '')))
+  checksIn(command).every(check => /^(types|lint|format)$/.test(kindOf(checkOf(check)?.runner ?? '')))
 
 /** Cargo ends a build, a type check or a lint with "Finished" only when it succeeded: one for each. */
 const isFinished = (command: string, output: string): boolean => {
@@ -248,7 +273,8 @@ export const verdictOf = (command: string, ran: { text?: string; isError?: true;
   if (ran.isError && !(isHidden && endsHarmlessly(command))) return 'failed'
   const exits = printedExits(command, output)
   const isFailed = looksFailed(output, command) || exits.some(code => code !== null && code !== 0)
-  if (isFailed && isPutBack(command)) return 'unknown'
+  // A failure can also come from a test's own file, spoiled on purpose; copying one elsewhere takes no pass away.
+  if (isPutBack(command, isFailed ? () => true : isOwnFile)) return 'unknown'
   const isMended = isFailed && isLastRunPassed(command, output)
   if (isFailed && !isMended) return 'failed'
   // That a dry run ended is not enough: it has to say that it passed.

@@ -628,6 +628,7 @@ describe('a failure that is not about the code as it is now', () => {
       "S=/tmp/s\ncp src/a.py src/b.py $S/\nsed -i 's/1/2/' src/a.py\npytest -q | tail -2\ncp $S/a.py $S/b.py src/",
       "sed -i 's/1/2/' src/a.py && pytest -q | tail -2; git checkout -q -- src/a.py",
       "python3 - <<'E'\nopen('src/a.py', 'w').write('')\nE\npytest -q | tail -2; git restore src/a.py",
+      'S=/tmp/s; cp $S/out.pdf $S/keep.pdf; cp $S/bad.pdf $S/out.pdf; python3 tests/check.py | tail -2; cp $S/keep.pdf $S/out.pdf',
     ])
       expect([command, says(command, F)]).toEqual([command, 'unknown'])
     const two = 'cp a.py a.bak; sed -i s/1/2/ a.py; pytest -q | tail -1; sed -i s/3/4/ a.py; pytest -q | tail -1; cp a.bak a.py'
@@ -700,6 +701,69 @@ describe('a failure that is not about the code as it is now', () => {
       [PUT_BACK]: { text: '1 failed' },
     })
     expect(icons).toEqual(['failed', 'todo'])
+  })
+})
+
+describe('a pass that does not show what failed is mended', () => {
+  test('is that of another tool', () => {
+    for (const [passed, failed] of [
+      ['npm test', 'cargo test'],
+      ['cargo test', 'npx vitest run'],
+      ['pnpm test', 'python3 -m unittest discover'],
+      ['pnpm build', 'cargo build'],
+      ['npm run lint', 'cargo clippy'],
+      ['cargo clippy', 'shellcheck a.sh'],
+      ['cargo fmt --check', 'cargo clippy'],
+      ['cargo clippy', 'cargo fmt --check'],
+      ['npx eslint .', 'npx prettier --check .'],
+      ['cargo test', 'make test'],
+    ] as const)
+      expect([passed, failed, covers(passed, failed)]).toEqual([passed, failed, false])
+  })
+  test('but not that of the same tool under another name, or of all checks', () => {
+    for (const [passed, failed] of [
+      ['npm test', 'npx vitest run a.test.ts'],
+      ['npx tsc --noEmit', 'npm run typecheck'],
+      ['uv run pytest', 'python3 -m unittest test_a'],
+      ['npx prettier --check src', 'npx prettier --check src/a.ts'],
+      ['make test', 'cargo test'],
+      ['pnpm verify', 'cargo test'],
+      ['just verify', 'npm run lint'],
+    ] as const)
+      expect([passed, failed, covers(passed, failed)]).toEqual([passed, failed, true])
+  })
+  test('is one on files that the same command puts back', () => {
+    const says = (command: string) => verdictOf(command, { text: '3 passed' })
+    for (const command of [
+      'git stash -q; npm test | tail -1; git stash pop -q',
+      "cp src/a.ts /tmp/a.keep; sed -i 's/1/2/' src/a.ts; npm test | tail -1; cp /tmp/a.keep src/a.ts",
+      "sed -i 's/1/2/' src/a.ts; npm test; git checkout -q -- .",
+    ])
+      expect([command, says(command)]).toEqual([command, 'unknown'])
+    for (const command of [
+      'S=/tmp/s; cp src/a.ts $S/a.keep; npm test; cp $S/out/app $S/app.keep',
+      'cp a.txt b.txt; npm test; cp /tmp/app.good target/release/app',
+      'git checkout -qb next; npm test; git checkout -q main; git merge -q next',
+      'npm test; git stash -q; git stash pop -q',
+    ])
+      expect([command, says(command)]).toEqual([command, 'passed'])
+  })
+  const FAILS = { text: 'Exit code 1\n1 failed', isError: true } as const
+  const after = async ($: any, on: On, runs: [string, { text: string; isError?: true }][]) =>
+    (await played($, on, [...RUN, START_1, EDIT, ...runs.map(([command]) => bash(command)), DONE_1], Object.fromEntries(runs))).icons
+  test('another tool leaves the step failed', async ($, on) => {
+    expect(await after($, on, [['cargo test', FAILS], ['npm test', { text: '3 passed' }]])).toEqual(['failed', 'todo'])
+  })
+  test('files put back leave the step open', async ($, on) => {
+    expect(await after($, on, [['git stash -q; npm test; git stash pop -q', { text: '3 passed' }]])).toEqual(['unchecked', 'todo'])
+  })
+  test('a formatter that writes the files mends its own check, and nothing else', async ($, on) => {
+    const passes = { text: '3 passed' }
+    expect(await after($, on, [['cargo fmt --check', FAILS], ['cargo fmt', { text: '' }], ['cargo test', passes]])).toEqual(['done', 'todo'])
+  })
+  test('a formatter does not mend a lint', async ($, on) => {
+    const passes = { text: '3 passed' }
+    expect(await after($, on, [['cargo clippy', FAILS], ['cargo fmt', { text: '' }], ['cargo test', passes]])).toEqual(['failed', 'todo'])
   })
 })
 
