@@ -14,13 +14,15 @@ import {
   withFailure,
   withFile,
   withMended,
+  withMoves,
   withOpen,
   withPass,
   withRunning,
   withTasks,
+  withWrites,
 } from './board'
 import type { Row, Shown } from './board'
-import { endOf, failedTests, formatsIn, isCheckCommand, scriptWrites, verdictOf, verdictOfEnded, writesFiles } from './checks'
+import { endOf, failedTests, filesWritten, formatsIn, isCheckCommand, movesIn, scriptWrites, verdictOf, verdictOfEnded, writesFiles } from './checks'
 import { bigNumber, cellTrack, icon, track } from './draw'
 import { parseProgress } from './parse'
 import { sampleBoard } from './sample'
@@ -218,18 +220,25 @@ export const register: Register = on => {
 
     await change($, before => {
       let b = before
-      if (isEdit) b = withOpen(b, now)
+      const isCheck = isCheckCommand(command)
+      const verdict = isCheck ? verdictOf(command, ran) : 'unknown'
+      const moves = isError && !isCheck ? null : movesIn(command, root, verdict === 'failed')
+      if (moves) b = withMoves(b, moves.before, now)
+      if (isEdit) {
+        const isNew = (ran.result as { type?: string } | undefined)?.type === 'create'
+        b = withWrites(withOpen(b, now), isFileEdit ? [isNew ? `new:${path}` : path] : filesWritten(command, root))
+      }
       const formats = isError ? [] : formatsIn(command)
       if (formats.length > 0) b = withMended(b, formats)
       // One command can write and then check: the check counts after the write.
-      if (isCheckCommand(command)) {
-        const verdict = verdictOf(command, ran)
+      if (isCheck) {
         if (verdict === 'passed') b = withPass(b, command, now + 1)
         else if (verdict === 'failed') b = withFailure(b, command, failedTests(ran.text ?? ''), now + 1)
         else b = withOpen(b, now)
         const id = (ran.result as { backgroundTaskId?: string } | undefined)?.backgroundTaskId
         if (id !== undefined) b = withRunning(b, id, command, now + 1)
       }
+      if (moves) b = withMoves(b, moves.after, now + 1)
       const isMain = args.agentId === undefined
       const tasks = isMain && !isError ? tasksAfter(b.tasks, e.tool, args, ran.result) : null
       if (tasks) b = withTasks(b, tasks)

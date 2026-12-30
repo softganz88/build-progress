@@ -767,6 +767,131 @@ describe('a pass that does not show what failed is mended', () => {
   })
 })
 
+describe('code broken in one command and put back in a later one', () => {
+  const [FAILS, PASSES, DONE] = [{ text: 'Exit code 1\n1 failed', isError: true }, { text: '3 passed' }, { text: '' }] as const
+  const [SAVE, BACK] = ['S=/tmp/s; cp src/a.ts $S/a.bak', 'S=/tmp/s; cp $S/a.bak src/a.ts']
+  const BREAK = "sed -i 's/1/2/' src/a.ts"
+  type Ran = { text: string; isError?: true }
+  // One command can run several times, with another result each time.
+  const after = async ($: any, on: On, ...runs: [string, Ran][]) => {
+    const named = runs.map(([command, ran], i) => [`${command} # ${i}`, ran] as const)
+    return (await played($, on, [...RUN, START_1, ...named.map(([command]) => bash(command)), DONE_1], Object.fromEntries(named))).icons[0]
+  }
+  const broken: [string, Ran][] = [[SAVE, DONE], [BREAK, DONE], ['npm test', FAILS]]
+  test('leaves the step open, neither failed nor done', async ($, on) => {
+    expect(await after($, on, ...broken, [BACK, DONE])).toBe('unchecked')
+  })
+  for (const command of ['cp /tmp/s/a.bak src/a.ts 2>/dev/null', '(cd /p && cp -f /tmp/s/a.bak ./src/a.ts)', 'mv "/tmp/s/a.bak" "src/a.ts" > /dev/null 2>&1'])
+    test(`also with ${command}`, async ($, on) => {
+      expect(await after($, on, ...broken, [command, DONE])).toBe('unchecked')
+    })
+  test('and a check that passes then completes it', async ($, on) => {
+    expect(await after($, on, ...broken, [BACK, DONE], ['cargo test', PASSES])).toBe('done')
+  })
+  test('is a failure until it is put back', async ($, on) => {
+    expect(await after($, on, ...broken, ['cargo test', PASSES])).toBe('failed')
+  })
+  test('does not hide one from before the file was saved', async ($, on) => {
+    expect(await after($, on, ['npm test', FAILS], ...broken, [BACK, DONE], ['cargo test', PASSES])).toBe('failed')
+  })
+  test('nor one that a change since undone had mended', async ($, on) => {
+    const runs: [string, Ran][] = [['npm test', FAILS], [SAVE, DONE], [BREAK, DONE], ['npm test', PASSES], [BACK, DONE]]
+    expect(await after($, on, ...runs, ['cargo test', PASSES])).toBe('failed')
+  })
+  test('nor one that may come from another file', async ($, on) => {
+    expect(await after($, on, [SAVE, DONE], [`${BREAK} src/b.ts`, DONE], ['npm test', FAILS], [BACK, DONE])).toBe('failed')
+  })
+  test('nor when another copy is put there', async ($, on) => {
+    expect(await after($, on, ...broken, ['cp /tmp/other/a.ts src/a.ts', DONE])).toBe('failed')
+  })
+  test('can be put back by git', async ($, on) => {
+    const commit = ['git add -A && git commit -qm x', DONE] as [string, Ran]
+    expect(await after($, on, commit, [BREAK, DONE], ['npm test', FAILS], ['git checkout -q -- src/a.ts', DONE])).toBe('unchecked')
+  })
+  test('but not by a checkout of something else', async ($, on) => {
+    const commit = ['git add -A && git commit -qm x', DONE] as [string, Ran]
+    expect(await after($, on, commit, [BREAK, DONE], ['npm test', FAILS], ['git checkout -q -- src/b.ts', DONE])).toBe('failed')
+  })
+  test('nor by a new branch', async ($, on) => {
+    const commit = ['git add -A && git commit -qm x', DONE] as [string, Ran]
+    expect(await after($, on, commit, [BREAK, DONE], ['npm test', FAILS], ['git checkout -qb fix/a.b', DONE])).toBe('failed')
+  })
+  const both: [string, Ran][] = [['cp src/a.ts src/b.ts /tmp/s/', DONE], [BREAK, DONE], ['npm test', FAILS], ['cp /tmp/s/a.ts src/a.ts', DONE]]
+  const next: [string, Ran][] = [["sed -i 's/1/2/' src/b.ts", DONE], ['npm test', FAILS]]
+  test('also when several files were saved', async ($, on) => {
+    expect(await after($, on, ...both)).toBe('unchecked')
+  })
+  test('and broken in turn', async ($, on) => {
+    expect(await after($, on, ...both, ...next, ['cp /tmp/s/b.ts src/b.ts', DONE])).toBe('unchecked')
+  })
+  test('but not when another one of them is put back', async ($, on) => {
+    expect(await after($, on, ...both, ...next, ['cp /tmp/s/a.ts src/a.ts', DONE])).toBe('failed')
+  })
+  test('nor by a copy put over an unchanged file', async ($, on) => {
+    expect(await after($, on, [SAVE, DONE], ['npm test', FAILS], [BACK, DONE])).toBe('failed')
+  })
+  test('nor by a copy that waited for the check to pass', async ($, on) => {
+    expect(await after($, on, [SAVE, DONE], [BREAK, DONE], ['npm test && cp /tmp/s/a.bak src/a.ts', FAILS])).toBe('failed')
+  })
+  test('nor by a copy that failed', async ($, on) => {
+    expect(await after($, on, ...broken, [BACK, { text: 'Exit code 1\ncp: cannot stat', isError: true }])).toBe('failed')
+  })
+  test('nor by a stash put back with a change on top', async ($, on) => {
+    expect(await after($, on, ['git stash -q', DONE], [BREAK, DONE], ['npm test', FAILS], ['git stash pop -q', DONE])).toBe('failed')
+  })
+  test('nor by git in another folder', async ($, on) => {
+    const commit = ['git commit -qm x', DONE] as [string, Ran]
+    expect(await after($, on, commit, [BREAK, DONE], ['npm test', FAILS], ['cd /tmp/other && git reset -q --hard', DONE])).toBe('failed')
+  })
+  for (const command of ['git checkout .', 'git reset -q --hard', 'git reset --hard HEAD'])
+    test(`${command} puts back every file`, async ($, on) => {
+      const commit = ['git commit -qm x', DONE] as [string, Ran]
+      expect(await after($, on, commit, [BREAK, DONE], ['npm test', FAILS], [command, DONE])).toBe('unchecked')
+    })
+  for (const command of ['git reset -q', 'git reset --hard HEAD~1', 'git checkout main', 'git checkout abc123 -- src/a.ts'])
+    test(`${command} does not`, async ($, on) => {
+      const commit = ['git commit -qm x', DONE] as [string, Ran]
+      expect(await after($, on, commit, [BREAK, DONE], ['npm test', FAILS], [command, DONE])).toBe('failed')
+    })
+  test('but leaves a new one', async ($, on) => {
+    const made: [string, object] = ['Write', { file_path: '/p/new.ts' }]
+    const runs = [...RUN, START_1, bash('git commit -qm x'), made, bash('npm test'), bash('git checkout .'), DONE_1]
+    const answers = { 'npm test': FAILS, 'git commit -qm x': DONE, 'git checkout .': DONE, undefined: { text: '', result: { type: 'create' } } }
+    expect((await played($, on, runs, answers)).icons[0]).toBe('failed')
+  })
+  test('can be the code without the changes, looked at with a stash', async ($, on) => {
+    expect(await after($, on, ['git stash -q', DONE], ['npm test', FAILS], ['git stash pop -q', DONE])).toBe('unchecked')
+  })
+})
+
+describe('what other commands print is not the result of the check', () => {
+  const says = (command: string, text: string) => verdictOf(command, { text })
+  test('such as the exit code of one that only looks', () => {
+    expect(says('grep -n TODO a.ts; echo "grep exit $?"; npm test | tail -1', 'grep exit 1\n3 passed')).toBe('passed')
+    expect(says('npm test > a.log; echo "exit $?"; diff a.log b.log; echo "exit $?"', 'exit 0\nexit 1')).toBe('passed')
+    expect(says('npm test > a.log; echo "exit $?"; diff a.log b.log; echo "exit $?"', 'exit 1\nexit 0')).toBe('failed')
+    expect(says('./bench; echo "bench exit $?"; npm test | tail -1', 'bench exit 1\n3 passed')).toBe('failed')
+  })
+  test('or an old log, when a title says where the check begins', () => {
+    const run = 'cat old.log; echo "== now"; npm test | tail -3'
+    expect(says(run, 'Tests  2 failed\n== now\nTests  3 passed (3)')).toBe('passed')
+    expect(says(run, 'Tests  3 passed (3)\n== now\nTests  2 failed')).toBe('failed')
+    expect(says(run, 'Tests  3 passed (3)\n== now\nstarting')).toBe('unknown')
+    expect(says('echo "== now"; npm test | tail -3; echo "== old"; cat old.log', '== now\nTests  3 passed (3)\n== old\n2 failed')).toBe('passed')
+  })
+  test('but not when that is not clear', () => {
+    expect(says('cat old.log; npm test | tail -3', '2 failed\n3 passed')).toBe('failed')
+    expect(says('cat old.log; echo "== now"; npm test | tail -3', '== now\n2 failed\n== now\n3 passed')).toBe('failed')
+    expect(says('./bench; echo "== now"; npm test | tail -3', 'bench: 2 failed\n== now\n3 passed')).toBe('failed')
+    expect(says('set -o pipefail; npm test | grep -c ok; echo "exit $?"; npm run lint', '3\nexit 1\n0 errors')).toBe('failed')
+    const own = `grep -q key a.ts || echo "FAIL: no key"; echo "== now"; npm test | tail -3`
+    expect(says(own, 'FAIL: no key\n== now\n3 passed')).toBe('failed')
+    expect(says(own, '== now\n3 passed')).toBe('passed')
+    expect(says('echo "== now"; npm test | tail -3; echo "== more"; test -s a.log || echo "FAILED: empty"', '== now\n3 passed\n== more\nFAILED: empty')).toBe('failed')
+    expect(says('cat old.log; echo now; npm test | tail -3', 'now\n2 failed, see now\n3 passed')).toBe('failed')
+  })
+})
+
 describe('a dry run in a tests folder is a check', () => {
   test('by its name', () => {
     for (const command of ['tests/dryrun.sh', 'bash tests/dry-run.sh login', 'python3 -I tests/cli/dry_run.py'])

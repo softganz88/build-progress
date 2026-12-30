@@ -167,6 +167,45 @@ const printedExits = (command: string, output: string): (number | null)[] => {
   })
 }
 
+/** The title that `echo "== after"` prints. */
+const titleOf = (part = ''): string | undefined => /^\s*echo\s+(?:-\S+\s+)*["']?([^"'$`\\]{3,})/.exec(part)?.[1]?.trim()
+
+/** The lines around the one that is this title; null when there is none, or more than one. */
+const splitAt = (output: string, title: string | undefined): [string, string] | null => {
+  const lines = output.split('\n')
+  const at = lines.flatMap((line, i) => (line.trim() === title ? i : []))
+  return at.length === 1 ? [lines.slice(0, at[0]).join('\n'), lines.slice((at[0] ?? 0) + 1).join('\n')] : null
+}
+
+/** Commands that only look around or tidy up: how they end says nothing about a check. */
+const LOOKS = /^(ls|e?grep|rg|cat|cmp|diff|find|git|kill|pkill|pgrep|rm|test|\[)\s/
+const IS_PLAIN = /^((cd|cp|mv|mkdir|export|echo|printf|head|tail|sort|uniq|wc|cut|tr|awk|sleep|wait|true|set|sed\s+-n)\b|\w+=)/
+
+/** The output without what is clearly another command's: the exit code of a `grep`, or a file shown under another title. */
+const ownOutput = (command: string, output: string): string => {
+  const parts = partsOf(command).map(part => part.trim())
+  const isCheck = (part: string) => checkOf(part) !== null
+  const labels = parts.map(part => /[\w-]+[=: ]+(?=\$\?)/.exec(part)?.[0])
+  const text = [...new Set(labels)].reduce<string>((all, label) => {
+    if (label === undefined) return all
+    const by = labels.flatMap((other, i) => (other === label ? (parts[i - 2] ?? '') : []))
+    const codes = new RegExp(`(?<![\\w-])${label}\\d+\\b`, 'g')
+    if (all.match(codes)?.length !== by.length) return all
+    let n = 0
+    return all.replace(codes, code => (LOOKS.test(`${by[n++]} `) && !/\bpipefail\b/.test(command) ? '' : code))
+  }, output)
+
+  const [first, last] = [parts.findIndex(isCheck), parts.findLastIndex(isCheck)]
+  const run = (part: string, i: number) => i % 2 === 0 && part !== ''
+  const [before, after] = [parts.slice(0, first).filter(run), parts.slice(last + 1).filter((part, i) => run(part, i + 1))]
+  // `grep … || echo "FAIL: …"` is a check of its own.
+  const isOther = (part: string) => LOOKS.test(`${part} `) || (IS_PLAIN.test(part) && !/fail|error|not ok|✗|✕/i.test(part))
+  if (![...before, ...after].every(isOther)) return text
+  const from = splitAt(text, titleOf(before.filter(part => !/^(cd|export)\b|^\w+=/.test(part)).at(-1)))
+  if (!from) return text
+  return splitAt(from[1], after.map(titleOf).find(Boolean))?.[0] ?? from[1]
+}
+
 /** Whether the command ends by running its only check again, or more of it, and shows that this last run passed. */
 const isLastRunPassed = (command: string, output: string): boolean => {
   const checks = checksIn(command)
@@ -181,44 +220,117 @@ const isLastRunPassed = (command: string, output: string): boolean => {
   // A title printed between the last two says where the last one's output begins.
   const parts = partsOf(command)
   const [before = 0, at = 0] = parts.flatMap((part, i) => (i % 2 === 0 && checkOf(part) ? i : [])).slice(-2)
-  const titles = parts.slice(before, at).flatMap(part => /^\s*echo\s+["']?([^"'$`\\]{3,})/.exec(part)?.[1]?.trim() ?? [])
-  const from = Math.max(-1, ...titles.map(title => output.lastIndexOf(title)))
-  const results = output
-    .slice(Math.max(0, from))
+  const titled = splitAt(output, parts.slice(before, at).map(titleOf).findLast(Boolean))
+  const results = (titled?.[1] ?? output)
     .split('\n')
     .flatMap(line => (looksFailed(line, command) ? 'failed' : looksPassed(line) ? 'passed' : []))
-  return results.length >= (from < 0 ? checks.length : 1) && results.at(-1) === 'passed'
+  return results.length >= (titled ? 1 : checks.length) && results.at(-1) === 'passed'
 }
 
 /** The words of a command, without its options. */
-const wordsOf = (part: string): string[] => unquoted(part).trim().split(/\s+/).filter(word => !word.startsWith('-'))
+const wordsOf = (part: string): string[] =>
+  unquoted(part)
+    // Without a comment, where its output goes, and the bracket it stands in.
+    .replace(/\s#[^]*$|\s[\d&]?(>{1,2}|<)&?\s*[^\s)]+/g, '')
+    .replace(/\)+\s*$/, '')
+    .trim()
+    .split(/\s+/)
+    .filter(word => !word.startsWith('-'))
+    .map(word => word.replace(/^\.\/(?=.)/, ''))
+
+/** A written file whose name is not plain to see. */
+const UNNAMED = ''
+
+const STASH = 'stash(?!\\s+(pop|apply|list|show|drop))'
+const POP = 'stash\\s+(pop|apply)'
+const isGit = (part: string, verbs: string): boolean => new RegExp(`^git\\s+(-C\\s+\\S+\\s+)?(${verbs})\\b`).test(part)
+const isCopy = (part: string): boolean => /^(cp|mv)\s/.test(part)
+
+/** The name of a copy kept for later. */
+const BACKUP = /\b(bak|orig|good|keep|saved?|backup)\b/i
+
+/** The command's parts, each without the bracket or keyword it stands behind. */
+const stepsOf = (command: string): string[] =>
+  partsOf(withTmp(command)).map(part => part.replace(/^[\s({]*((do|then|else)\s+)?/, ''))
 
 /** Whether a path is one of the project's own files, and not something built or a copy kept elsewhere. */
 const isOwnFile = (path: string): boolean => !isElsewhere(path) && !/(^|\/)(target|dist|build|node_modules)\//.test(path)
 
 /** Whether the command changes files, checks them, and puts them back: its result is then about files that are gone. */
 const isPutBack = (command: string, isCounted: (path: string) => boolean): boolean => {
-  const parts = partsOf(withTmp(command)).map(part => part.replace(/^[\s({]*((do|then|else)\s+)?/, ''))
+  const parts = stepsOf(command)
   const isCheck = (part: string) => checkOf(part) !== null
   const before = parts.slice(0, parts.findIndex(isCheck))
   const after = parts.slice(parts.findLastIndex(isCheck) + 1)
-  const git = (part: string, verbs: string) => new RegExp(`^git\\s+(-C\\s+\\S+\\s+)?(${verbs})\\b`).test(part)
-  if (before.some(part => git(part, 'stash(?!\\s+(pop|apply|list|show|drop))')) && after.some(part => git(part, 'stash\\s+(pop|apply)')))
-    return true
-  const isChanged = before.some(part => git(part, 'checkout(?!\\s+-\\w*b)|restore|revert|apply|show') || /^(cp|mv|patch|python3?|(sed|perl)\s+-\S*i)\b/.test(part))
-  const copies = before.filter(part => /^(cp|mv)\s/.test(part)).map(part => (wordsOf(part).at(-1) ?? '').replace(/\/$/, ''))
+  if (before.some(part => isGit(part, STASH)) && after.some(part => isGit(part, POP))) return true
+  const isChanged = before.some(part => isGit(part, 'checkout(?!\\s+-\\w*b)|restore|revert|apply|show') || /^(cp|mv|patch|python3?|(sed|perl)\s+-\S*i)\b/.test(part))
+  const copies = before.filter(isCopy).map(part => (wordsOf(part).at(-1) ?? '').replace(/\/$/, ''))
   return (
     isChanged &&
     after.some(
       part =>
-        git(part, 'checkout|restore|apply\\s+(-R|--reverse)') ||
-        (/^(cp|mv)\s/.test(part) &&
+        isGit(part, 'checkout|restore|apply\\s+(-R|--reverse)') ||
+        (isCopy(part) &&
           isCounted(wordsOf(part).at(-1) ?? '') &&
           wordsOf(part)
             .slice(1, -1)
-            .some(from => /\b(bak|orig|good|keep|saved?|backup)\b/i.test(from) || copies.some(to => from === to || from.startsWith(`${to}/`)))),
+            .some(from => BACKUP.test(from) || copies.some(to => from === to || from.startsWith(`${to}/`)))),
     )
   )
+}
+
+/**
+ * A file copied, or all files, "*", to or from the last commit ("HEAD") or "stash".
+ * `isKept` is a copy for later; `gone` is what is no longer there after it.
+ */
+export type Move = { from: string; to: string; isKept?: boolean; gone?: string }
+
+const movesOf = (part: string, root: string): Move[] => {
+  if (isGit(part, 'commit')) return [{ from: '*', to: 'HEAD', isKept: true }]
+  if (isGit(part, STASH)) return [{ from: '*', to: 'stash', isKept: true, gone: 'stash' }]
+  if (isGit(part, POP)) return [{ from: 'stash', to: 'stash' }]
+  if (isGit(part, 'reset') && !/\s--hard\b/.test(part)) return []
+  if (isGit(part, 'reset') && /^(reset|HEAD)$/.test(wordsOf(part).at(-1) ?? '')) return [{ from: 'HEAD', to: '*' }]
+  // Any file may be another one after these.
+  if (isGit(part, 'switch|reset|merge|pull|rebase|cherry-pick|revert')) return [{ from: UNNAMED, to: UNNAMED }]
+  if (isGit(part, 'checkout|restore')) {
+    if (/\s-\w*b\b|\s--staged\b/.test(part)) return []
+    // Without `--`, a name may be that of a branch or a commit.
+    const [head = '', files] = unquoted(part).split(/\s--\s/)
+    const words = files === undefined ? wordsOf(head).filter(word => !/^(git|checkout|restore|HEAD)$/.test(word)) : wordsOf(files)
+    const isFromHead =
+      !/\s--source\b/.test(part) &&
+      (files === undefined ? words.every(word => /(\.\w+|\/|^\.)$/.test(word)) : /^(checkout|restore|HEAD)$/.test(wordsOf(head).at(-1) ?? ''))
+    return isFromHead ? words.map(word => ({ from: 'HEAD', to: word === '.' ? '*' : word })) : [{ from: UNNAMED, to: UNNAMED }]
+  }
+  if (!isCopy(part)) return []
+  const files = wordsOf(part).slice(1)
+  const target = files.pop() ?? ''
+  const isFolder = files.length > 1 || /(^|\/)\.{0,2}$/.test(target)
+  return files.map(from => {
+    // `cp a.ts $S`: a name without an ending is a folder's.
+    const isInside = isFolder || (/\.\w+$/.test(from) && !/\.\w+$/.test(target))
+    const to = isInside ? `${target.replace(/\/$/, '')}/${from.split('/').pop()}` : target
+    return { from, to, isKept: isElsewhere(to, root) || BACKUP.test(to), gone: part.startsWith('mv') ? from : undefined }
+  })
+}
+
+/** The copies that a command makes before its last check, and after it. */
+export const movesIn = (command: string, root = '', isFailed = false): { before: Move[]; after: Move[] } => {
+  const parts = stepsOf(command)
+  const last = parts.findLastIndex(part => checkOf(part) !== null)
+  // Git in a scratch folder, or in one that is not plain to see, is about another project.
+  const isThere = (folder = '') => folder.includes('$') || isElsewhere(`${folder}/`, root)
+  const folders = parts.map(part => /^cd\s+(\S+)/.exec(unquoted(part))?.[1])
+  const moves = parts.map((part, i) => {
+    const folder = /^git\s+-C\s+(\S+)/.exec(unquoted(part))?.[1] ?? folders.slice(0, i).findLast(Boolean)
+    return part.startsWith('git') && isThere(folder) ? [] : movesOf(part, root)
+  })
+  const [before, after] = [moves.slice(0, Math.max(0, last)).flat(), moves.slice(last + 1).flat()]
+  // Without a check, a commit has what the command wrote; a copy is mostly made before a change.
+  if (last < 0) return { before: after.filter(move => move.to !== 'HEAD'), after: after.filter(move => move.to === 'HEAD') }
+  // What follows a failed check with `&&` did not run.
+  return { before, after: isFailed && parts[last + 1] === '&&' ? [] : after }
 }
 
 const isInBackground = (command: string): boolean => /(?<![&>])&(?![&>\d])/.test(bare(command))
@@ -238,7 +350,7 @@ const isExitHidden = (command: string): boolean => {
 
 /** Whether an error at the end is more likely that of a command which only looks around or tidies up. */
 const endsHarmlessly = (command: string): boolean =>
-  /^(ls|e?grep|rg|cat|cmp|diff|find|git|kill|pkill|pgrep|rm|test|\[)\s/.test(
+  LOOKS.test(
     partsOf(command).filter(part => part.trim() !== '').at(-1)?.trim() ?? '',
   )
 
@@ -272,19 +384,20 @@ export const verdictOf = (command: string, ran: { text?: string; isError?: true;
   const isHidden = isExitHidden(command)
   if (ran.isError && !(isHidden && endsHarmlessly(command))) return 'failed'
   const exits = printedExits(command, output)
-  const isFailed = looksFailed(output, command) || exits.some(code => code !== null && code !== 0)
+  const own = ownOutput(command, output)
+  const isFailed = looksFailed(own, command) || exits.some(code => code !== null && code !== 0)
   // A failure can also come from a test's own file, spoiled on purpose; copying one elsewhere takes no pass away.
   if (isPutBack(command, isFailed ? () => true : isOwnFile)) return 'unknown'
   const isMended = isFailed && isLastRunPassed(command, output)
   if (isFailed && !isMended) return 'failed'
   // That a dry run ended is not enough: it has to say that it passed.
-  if (checksIn(command).some(run => /\bdry[-_]?run[\w-]*\.\w+/.test(run)) && !looksPassed(output)) return 'unknown'
+  if (checksIn(command).some(run => /\bdry[-_]?run[\w-]*\.\w+/.test(run)) && !looksPassed(own)) return 'unknown'
   const isPassed =
     !isHidden ||
     isMended ||
-    looksPassed(output) ||
+    looksPassed(own) ||
     isSilentPass(command, output) ||
-    isFinished(command, output) ||
+    isFinished(command, own) ||
     (exits.length > 0 && exits.every(code => code === 0))
   return isPassed ? 'passed' : 'unknown'
 }
@@ -305,12 +418,12 @@ export const endOf = (text: string): { id: string; file: string; code: number | 
 const isNotes = (path: string): boolean => /\.(md|log|txt)$/.test(path)
 
 /** Whether a part of a command is a `sed -i` on more than notes. */
-const isSedEdit = (part: string): boolean => {
-  if (!/\bsed\s+(-\w+\s+)*-i/.test(part)) return false
+const sedFiles = (part: string): string[] => {
+  if (!/\bsed\s+(-\w+\s+)*-i/.test(part)) return []
   const words = (part.match(/"(?:\\.|[^"\\])*"|'[^']*'|\S+/g) ?? []).map(unquoted).filter(word => !word.startsWith('-'))
   // `sed`, its script, then the files.
-  const files = words.slice(2)
-  return files.length === 0 || !files.every(isNotes)
+  const files = words.slice(words.indexOf('sed') + 2, words.findIndex(word => word.startsWith('#')) >>> 0)
+  return files.length === 0 ? [UNNAMED] : files.filter(file => !isNotes(file))
 }
 
 /** The command with its own variables for scratch folders filled in: `S=/tmp/x; echo 1 > $S/a`. */
@@ -351,9 +464,9 @@ const PY_WRITES =
  * Whether a Python script writes to project files. Where the file it writes is not plain to see,
  * it may be any path that the script or its arguments name; with none, it counts as the project's.
  */
-export const scriptWrites = ({ text, args = '', before = '' }: Script, root = ''): boolean => {
+const scriptFiles = ({ text, args = '', before = '' }: Script, root = ''): string[] => {
   const targets = [...text.matchAll(PY_WRITES)].map(([, opened, written]) => (opened ?? written ?? '').trim())
-  if (targets.length === 0) return false
+  if (targets.length === 0) return []
 
   const literalOf = (value: string) => /^(?:(?:pathlib\.)?Path\()?[rf]?(['"])([^'"\n]*)\1\)?$/.exec(value.trim())?.[2]
   const valuesOf = (target: string): (string | undefined)[] => {
@@ -370,17 +483,23 @@ export const scriptWrites = ({ text, args = '', before = '' }: Script, root = ''
     ...[...text.matchAll(/(?<![\w'"]|\+\s*)[rbfu]{0,2}(['"])([^'"\s\\{][^'"\s\\]*)\1/g)].map(([, , word = '']) => word).filter(isPath),
     ...args.replace(/["']/g, '').split(/\s+/).filter(word => isPath(word) || word.includes('$')),
   ]
-  const paths = known.every(path => path !== undefined) ? known : named()
+  const paths = known.some(path => path === undefined) ? named() : known.flatMap(path => path ?? [])
 
   const folder = [...before.matchAll(/(?:^|[\s;&(])cd\s+["']?([^\s"';&|]+)/g)].at(-1)?.[1] ?? ''
-  return paths.length === 0 || !paths.every(path => isElsewhere(/^[/~$]/.test(path) ? path : `${folder}/${path}`, root))
+  return paths.length === 0 ? [UNNAMED] : paths.filter(path => !isElsewhere(/^[/~$]/.test(path) ? path : `${folder}/${path}`, root))
 }
 
+export const scriptWrites = (script: Script, root = ''): boolean => scriptFiles(script, root).length > 0
+
+/** The project files that a shell command writes, as far as it names them. */
+export const filesWritten = (command: string, root = ''): string[] => [
+  ...(/\b(git\s+apply|patch\s+-p)\b/.test(bare(command)) ? [UNNAMED] : []),
+  ...bare(command).split(/&&|\|\||[;\n|]/).flatMap(sedFiles),
+  ...[...withTmp(bare(command)).matchAll(/(?:^|[^\d&>=-])>{1,2}\s*["']?([^\s"'&;|>]+)/g)].flatMap(([, target = '']) =>
+    isElsewhere(target, root) ? [] : target,
+  ),
+  ...scriptsIn(withTmp(command)).flatMap(script => scriptFiles(script, root)),
+]
+
 /** Whether a shell command writes to project files. */
-export const writesFiles = (command: string, root = ''): boolean =>
-  /\b(git\s+apply|patch\s+-p)\b/.test(bare(command)) ||
-  bare(command).split(/&&|\|\||[;\n|]/).some(isSedEdit) ||
-  [...withTmp(bare(command)).matchAll(/(?:^|[^\d&>=-])>{1,2}\s*["']?([^\s"'&;|>]+)/g)].some(
-    ([, target = '']) => !isElsewhere(target, root),
-  ) ||
-  scriptsIn(withTmp(command)).some(script => scriptWrites(script, root))
+export const writesFiles = (command: string, root = ''): boolean => filesWritten(command, root).length > 0

@@ -1,6 +1,6 @@
-import type { Board, Claim, Mark, Step } from '../types'
+import type { Board, Claim, Mark, Save, Step } from '../types'
 import { checksIn, covers } from './checks'
-import type { Verdict } from './checks'
+import type { Move, Verdict } from './checks'
 
 export const EMPTY: Board = {
   tasks: [],
@@ -147,6 +147,49 @@ export const withFailure = (board: Board, command: string, failedTests: number, 
     failedTests,
   }
 }
+
+/** Whether what was written is this file; "*" is all files that git had. */
+const isFile = (written: string, file: string): boolean =>
+  file === '*' ? !/^(stash$|new:)/.test(written)
+  : written !== '' && (written === file || written.endsWith(`/${file}`) || file.endsWith(`/${written}`))
+
+const withSaves = (board: Board, change: (save: Save) => Save): Board => {
+  const saves = Object.entries(board.saves ?? {}).map(([to, save]) => [to, change(save)] as const)
+  // So many changes are not undone one by one any more.
+  return { ...board, saves: Object.fromEntries(saves.filter(([, save]) => save.edits.length < 100).slice(-20)) }
+}
+
+/** Files were written: the code is no longer as it was in the copies. */
+export const withWrites = (board: Board, files: string[]): Board =>
+  files.length === 0 ? board : withSaves(board, save => {
+    const then = save.edits.length > 0 ? save : { ...save, failing: board.failing, failedAt: board.failedAt }
+    return { ...then, edits: [...save.edits, ...files] }
+  })
+
+/**
+ * Files were copied or put back. Once every change since a copy is undone, what fails is again
+ * what failed then; the step stays open, as no check has seen the code since.
+ */
+export const withMoves = (board: Board, moves: Move[], now: number): Board =>
+  moves.reduce((b, { from, to, isKept, gone }) => {
+    const save = b.saves?.[from]
+    const countOf = (edits: string[]) => edits.filter(edit => isFile(edit, to)).length
+    const count = save && (save.from === '*' || isFile(save.from, to)) ? countOf(save.edits) : 0
+    if (save && count > 0) {
+      // A copy with the same changes to this file since is of the same file.
+      const undone = withSaves(withWrites(b, [to]), each => {
+        const edits = each.edits.slice(0, -1)
+        return countOf(edits) === count ? { ...each, edits: edits.filter(edit => !isFile(edit, to)) } : each
+      })
+      const isUndone = undone.saves?.[from]?.edits.length === 0
+      const { failing, failedAt } = isUndone ? save : b
+      return withOpen({ ...undone, failing, failedAt, ...(failedAt === 0 && { failures: 0, failedTests: 0 }) }, now)
+    }
+    if (!isKept) return withWrites(b, [to])
+    const { [to]: _, ...saves } = b.saves ?? {}
+    const kept = { ...b, saves: { ...saves, [to]: { from, failing: b.failing, failedAt: b.failedAt, edits: [] } } }
+    return gone === undefined ? kept : withWrites(kept, [gone])
+  }, board)
 
 export const withRunning = (board: Board, id: string, command: string, at: number): Board => ({
   ...board,

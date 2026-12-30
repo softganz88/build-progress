@@ -26,6 +26,9 @@ export type Mark = {
   doing?: string
 }
 
+/** A copy of a file, or of all files, kept by a command: what was failing then, and what was written since. */
+export type Save = { from: string; failing: string[]; failedAt: number; edits: string[] }
+
 export type Board = {
   tasks: Step[]
   file: { path: string; isLog: boolean; steps: Step[] } | null
@@ -37,6 +40,8 @@ export type Board = {
   passes: { command: string; at: number }[]
   /** Checks still running in the background, by task id, with when they started. */
   running?: Record<string, { command: string; at: number }>
+  /** The last commit ("HEAD"), the stash, and copies of files, by path. */
+  saves?: Record<string, Save>
   /** The checks that failed and have not passed since. */
   failing: string[]
   /** When the last check failed; 0 once none is failing. */
