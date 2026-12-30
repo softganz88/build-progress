@@ -206,10 +206,67 @@ const withTmp = (command: string): string =>
     command,
   )
 
+/** Whether a file is no code of the project: notes, or a file in a scratch folder. */
+export const isElsewhere = (path: string, root = ''): boolean =>
+  isNotes(path) || /^\/dev\b/.test(path) || (/^\/tmp\b/.test(path) && (root === '' || !path.startsWith(`${root}/`)))
+
+type Script = { text: string; args?: string; before?: string }
+
+/** The Python scripts written out in a command: fed to Python, saved as a .py file, or given with -c. */
+const scriptsIn = (command: string): Script[] => [
+  ...[...command.matchAll(/([^\n]*)<<-?[ \t]*(['"]?)(\w+)\2([^\n]*)\n([\s\S]*?)\n[ \t]*\3(?=\n|$)/g)].flatMap(
+    ([, start = '', , , end = '', text = ''], i, all) =>
+      /\bpython[\d.]*\b|\.py\b/.test(start + end)
+        ? { text, args: start.replace(/.*\bpython[\d.]*/, ''), before: command.slice(0, all[i]?.index) + start }
+        : [],
+  ),
+  ...[...command.matchAll(/\bpython[\d.]*[ \t]+(?:-\w+[ \t]+)*?-\w*c[ \t]*("(?:\\.|[^"\\])*"|'[^']*')([^\n|;&]*)/g)].map(
+    ({ index, 1: quoted = '', 2: args = '' }) => ({
+      text: quoted.slice(1, -1).replace(/\\(["\\$`])/g, '$1'),
+      args,
+      before: command.slice(0, index),
+    }),
+  ),
+]
+
+/** What a script opens for writing, writes, copies or renames; the file is in the first or second group, where it is known. */
+const PY_WRITES =
+  /\bopen\(((?:[^()\n]|\([^()\n]*\))*?),\s*(?:mode\s*=\s*)?['"][rbt]*[wax+][bt+]*['"]|([\w.]+|\([^()\n]*\)|\bPath\([^()\n]*\))\.(?:write_(?:text|bytes)\(|open\(\s*['"][rbt]*[wax+][bt+]*['"])|\b(?:shutil\.(?:copy\w*|move)|os\.(?:rename|replace))\(/g
+
+/**
+ * Whether a Python script writes to project files. Where the file it writes is not plain to see,
+ * it may be any path that the script or its arguments name; with none, it counts as the project's.
+ */
+export const scriptWrites = ({ text, args = '', before = '' }: Script, root = ''): boolean => {
+  const targets = [...text.matchAll(PY_WRITES)].map(([, opened, written]) => (opened ?? written ?? '').trim())
+  if (targets.length === 0) return false
+
+  const literalOf = (value: string) => /^(?:(?:pathlib\.)?Path\()?[rf]?(['"])([^'"\n]*)\1\)?$/.exec(value.trim())?.[2]
+  const valuesOf = (target: string): (string | undefined)[] => {
+    if (!/^\w+$/.test(target)) return [literalOf(target)]
+    // A name counts only when it is given nothing but plain paths.
+    if (new RegExp(`\\b(for|def|lambda|as)\\b[^\\n:]*\\b${target}\\b|\\b${target}\\s*,[^\\n=]*=[^=]`).test(text)) return [undefined]
+    const given = [...text.matchAll(new RegExp(`(?<![\\w.])${target}\\s*=(?!=)\\s*([^\\n;]*)`, 'g'))]
+    return given.length === 0 ? [undefined] : given.map(([, value = '']) => literalOf(value))
+  }
+  const known = targets.flatMap(valuesOf)
+  const isPath = (word: string) => /\/|\.\w{1,5}$/.test(word) && !/[<>()=;,|]/.test(word)
+  const named = () => [
+    // One that is joined to something before it is only the end of a path.
+    ...[...text.matchAll(/(?<![\w'"]|\+\s*)[rbfu]{0,2}(['"])([^'"\s\\{][^'"\s\\]*)\1/g)].map(([, , word = '']) => word).filter(isPath),
+    ...args.replace(/["']/g, '').split(/\s+/).filter(word => isPath(word) || word.includes('$')),
+  ]
+  const paths = known.every(path => path !== undefined) ? known : named()
+
+  const folder = [...before.matchAll(/(?:^|[\s;&(])cd\s+["']?([^\s"';&|]+)/g)].at(-1)?.[1] ?? ''
+  return paths.length === 0 || !paths.every(path => isElsewhere(/^[/~$]/.test(path) ? path : `${folder}/${path}`, root))
+}
+
 /** Whether a shell command writes to project files. */
-export const writesFiles = (command: string): boolean =>
+export const writesFiles = (command: string, root = ''): boolean =>
   /\b(git\s+apply|patch\s+-p)\b/.test(bare(command)) ||
   bare(command).split(/&&|\|\||[;\n|]/).some(isSedEdit) ||
   [...withTmp(bare(command)).matchAll(/(?:^|[^\d&>=-])>{1,2}\s*["']?([^\s"'&;|>]+)/g)].some(
-    ([, target = '']) => !/^(\/dev|\/tmp|&)/.test(target) && !isNotes(target),
-  )
+    ([, target = '']) => !isElsewhere(target, root),
+  ) ||
+  scriptsIn(withTmp(command)).some(script => scriptWrites(script, root))

@@ -19,7 +19,7 @@ import {
   withTasks,
 } from './board'
 import type { Row, Shown } from './board'
-import { endOf, failedTests, isCheckCommand, verdictOf, verdictOfEnded, writesFiles } from './checks'
+import { endOf, failedTests, isCheckCommand, scriptWrites, verdictOf, verdictOfEnded, writesFiles } from './checks'
 import { bigNumber, cellTrack, icon, track } from './draw'
 import { parseProgress } from './parse'
 import { sampleBoard } from './sample'
@@ -204,10 +204,15 @@ export const register: Register = on => {
     const isError = ran.isError === true
     const command = e.tool === 'Bash' && typeof args.command === 'string' ? args.command : ''
     const path = String(args.file_path ?? args.notebook_path ?? '')
-    const isScratch = path.startsWith('/tmp/') && !path.startsWith(`${await $.session.root()}/`)
-    const isEdit =
-      !isError &&
-      ((/^(Edit|Write|MultiEdit|NotebookEdit)$/.test(e.tool) && !isScratch && !/\.md$/i.test(path)) || writesFiles(command))
+    const root = await $.session.root()
+    const isFileEdit =
+      /^(Edit|Write|MultiEdit|NotebookEdit)$/.test(e.tool) &&
+      (path.startsWith('/tmp/') && !path.startsWith(`${root}/`)
+        ? // A script saved there may be one that changes the project.
+          path.endsWith('.py') && scriptWrites({ text: String(args.content ?? args.new_string ?? '') }, root)
+        : !/\.md$/i.test(path))
+    // A command that ended with an error did run, and may have written files first.
+    const isEdit = isFileEdit ? !isError : (!isError || /^\s*Exit code \d/.test(ran.text ?? '')) && writesFiles(command, root)
     const now = await $.clock.now()
 
     await change($, before => {

@@ -298,10 +298,14 @@ test('plays its three states, then switches to live; finished phases open on a p
 
 /** Runs tool calls and gives the state of each step, from its icon. */
 const played = async ($: Parameters<typeof call>[0] & { session: any; ui: any }, on: On, calls: [string, object?][], answers = {}) => {
-  Object.assign(engine(on).answers, answers)
+  const its = engine(on)
+  Object.assign(its.answers, answers)
   await $.session.start(START)
   const ui = await $.ui.mount({ ...pane(), surface: 'desktop' })
-  for (const [tool, args] of calls) await call($, tool, args)
+  for (const [tool, args] of calls) {
+    await call($, tool, args)
+    await its.clock.advance(10)
+  }
   const icons = (await ui.findAll({ type: 'Svg' })).slice(2).map((s: any) => String(s.props.alt))
   const texts = (await ui.findAll({ type: 'Text' })).map((s: any) => String(s.text))
   await ui.unmount()
@@ -560,9 +564,70 @@ describe('a finished build shows as finished', () => {
   })
 })
 
+const py = (script: string, args = '') => `python3 -${args} <<'E'\n${script}\nE`
+
+describe('code changed by an inline Python script needs a check again', () => {
+  const EDITS = [
+    py("p='src/a.ts'; s=open(p).read()\nassert s.count('a')==1\nopen(p,'w').write(s.replace('a','b'))"),
+    py("import re\ndef sub(p, a, b):\n    s = open(p).read(); open(p, 'w').write(s.replace(a, b))\nsub('README.md', 'a', 'b')\nsub('src/a.rs', 'a', 'b')"),
+    py("from pathlib import Path\nfor f in Path('src').glob('*.rs'):\n    f.write_text(f.read_text().replace('a', 'b'))"),
+    py("import json\nwith open('package.json', mode='w') as f: json.dump({}, f)"),
+    py('import sys\nopen(sys.argv[1], "w").write("x")', ' src/a.ts'),
+    py("import sys\nopen(sys.argv[2], 'w').write(open(sys.argv[1]).read())", ' /tmp/x/a.ts $f'),
+    py("import shutil\nshutil.copy('/tmp/x/a.ts', 'src/a.ts')"),
+    `python3 -c "open('src/a.ts','w').write('x')"`,
+    `python3 -c 'import sys; open("src/a.ts","a").write("x")' && git diff --stat`,
+    `S=/tmp/x; cat > $S/e.py <<'E'\np='src/a.ts'; open(p,'w').write('x')\nE\npython3 $S/e.py`,
+    `cd /p && ${py("open('src/a.ts','w').write('/tmp/x/a.ts')")}`,
+    py("for name in ['a', 'b']: open(f'src/{name}.ts', 'w').write(open('/tmp/x/a.ts').read())"),
+  ]
+  const OTHERS = [
+    py("import json; print(json.load(open('package.json'))['name'], open('src/a.ts', 'r').read())"),
+    py("p='docs/PLAN.md'; s=open(p).read()\nopen(p,'w').write(s.replace('src/a.ts','src/b.ts'))"),
+    py("s=open('src/a.ts').read()\nopen('/tmp/x/a.ts','w').write(s)"),
+    `S=/tmp/x; ${py("import sys\nopen(sys.argv[1]+'/out.json','w').write('{}')", ' "$S"')}`,
+    `S=/tmp/x; cd $S && ${py("open('lab.py','w').write('x')")}`,
+    `S=/tmp/x; cat > $S/e.py <<'E'\nopen('/tmp/x/b.py','w').write('x')\nE`,
+    `grep -rn "open(p,'w')" src`,
+    `git commit -F - <<'E'\nCall open('src/a.ts','w') from python\nE`,
+  ]
+  test('the scripts that write to the project, and no others', () => {
+    for (const command of EDITS) expect([command, writesFiles(command)]).toEqual([command, true])
+    for (const command of OTHERS) expect([command, writesFiles(command)]).toEqual([command, false])
+  })
+  const after = async ($: any, on: On, calls: [string, object?][], answers = {}) =>
+    (await played($, on, [...RUN, START_1, EDIT, bash('node --test'), ...calls, DONE_1], answers)).icons
+  test('after the last check, until one passes', async ($, on) => {
+    expect(await after($, on, [bash(EDITS[0]!)])).toEqual(['unchecked', 'todo'])
+  })
+  test('and that check then counts', async ($, on) => {
+    expect(await after($, on, [bash(EDITS[0]!), bash('node --test')])).toEqual(['done', 'todo'])
+  })
+  test('a check after the script in the same command counts too', async ($, on) => {
+    expect(await after($, on, [bash(`${EDITS[0]}\nnode --test`)])).toEqual(['done', 'todo'])
+  })
+  test('when a later command in the same call fails', async ($, on) => {
+    const command = `${EDITS[0]}\ngrep -c nothing src/a.ts`
+    expect(await after($, on, [bash(command)], { [command]: { text: 'Exit code 1\n0', isError: true } })).toEqual(['unchecked', 'todo'])
+  })
+  test('but not when the command never ran', async ($, on) => {
+    expect(await after($, on, [bash(EDITS[0]!)], { [EDITS[0]!]: { text: 'Permission denied by the user', isError: true } })).toEqual(['done', 'todo'])
+  })
+  test('a script saved to a scratch folder to change the project', async ($, on) => {
+    const saved = (content: string): [string, object] => ['Write', { file_path: '/tmp/x/e.py', content }]
+    expect(await after($, on, [saved("p='src/a.ts'; open(p,'w').write('x')"), bash('python3 /tmp/x/e.py')])).toEqual(['unchecked', 'todo'])
+  })
+  test('one that only reads the project does not', async ($, on) => {
+    const saved = (content: string): [string, object] => ['Write', { file_path: '/tmp/x/e.py', content }]
+    expect(await after($, on, [saved("print(open('src/a.ts').read())"), bash('python3 /tmp/x/e.py')])).toEqual(['done', 'todo'])
+  })
+})
+
 test('files of a project that is itself in /tmp do need a check', async ($, on) => {
   engine(on, {}, true, '/tmp/app')
   await $.session.start(START)
+  for (const command of ['echo 1 > /tmp/app/a.ts', py("open('/tmp/app/a.ts','w').write('x')"), `cd /tmp/app && ${py("open('a.ts','w').write('x')")}`])
+    expect([command, writesFiles(command, '/tmp/app'), writesFiles(command, '/p')]).toEqual([command, true, false])
   for (const [tool, args] of [...RUN, START_1, ['Write', { file_path: '/tmp/app/a.ts' }] as const, DONE_1]) await call($, tool, args)
   const ui = await $.ui.mount({ ...pane(), surface: 'desktop' })
   expect((await ui.findAll({ type: 'Svg' })).slice(2).map((s: any) => String(s.props.alt))).toEqual(['unchecked', 'todo'])
