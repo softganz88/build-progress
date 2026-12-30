@@ -1,7 +1,7 @@
 import { describe, expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { covers, failedTests, isAbout, isCheckCommand, looksFailed, verdictOf, writesFiles } from '../hooks/checks'
+import { checksIn, covers, failedTests, isAbout, isCheckCommand, looksFailed, verdictOf, writesFiles } from '../hooks/checks'
 import { cellTrack, track } from '../hooks/draw'
 import { parseProgress } from '../hooks/parse'
 
@@ -135,6 +135,22 @@ test('which commands are checks, failures and writes', () => {
   expect(writesFiles('sed -i s/a/b/ x.ts')).toBe(true)
   expect(writesFiles('echo hi > src/a.ts')).toBe(true)
   expect(writesFiles('ls 2>/dev/null; x 2>&1')).toBe(false)
+})
+
+test('a comment is no part of a check, and runs none', () => {
+  const RUNS: [string, string[]][] = [
+    ['npm test # 6', ['npm test']],
+    ['npm test 2>&1 | tail -3 # all of it', ['npm test']],
+    ["npm test # don't stop\nnpm run lint # it's quick", ['npm test', 'npm run lint']],
+    ['# first; npm run lint\nnpm test;# then && npm run build', ['npm test']],
+    ['ls # later: a; npm test', []],
+    // These are no comments.
+    ['npm test -- a#b', ['npm test -- a#b']],
+    ['npm test -- "a # b"', ['npm test -- "a # b"']],
+    ['echo "$(grep " # " a.sh)"; npm test', ['npm test']],
+    ["echo $'it\\'s # x'; npm test", ['npm test']],
+  ]
+  for (const [command, runs] of RUNS) expect([command, checksIn(command)]).toEqual([command, runs])
 })
 
 test('a step that changed files is done only once a check passes after it', async ($, on) => {
@@ -1711,7 +1727,8 @@ describe('notes that a test opens itself need its check again when they change',
 
 describe('a command counts in its own order', () => {
   const after = async ($: any, on: On, commands: [string, string][]) => {
-    const answers = Object.fromEntries(commands.map(([command, text]) => [command, { text }]))
+    const answers: Record<string, { text: string }[]> = {}
+    for (const [command, text] of commands) answers[command] = [...(answers[command] ?? []), { text }]
     return (await played($, on, [...RUN, START_1, ...commands.map(([command]) => bash(command)), DONE_1], answers)).icons[0]
   }
   const NOT_SEEN: [string, string][] = [
@@ -1910,6 +1927,13 @@ describe('a command counts in its own order', () => {
       expect(await after($, on, [...commands, its])).toBe('done')
     })
   }
+  test('a comment after a check does not make it another check', async ($, on) => {
+    const [, , commands] = MAY_BE_BACK[0]!
+    expect(await after($, on, [...commands, ['npm test # 6', '3 passed']])).toBe('done')
+  })
+  test('a check that is only in a comment did not run', async ($, on) => {
+    expect(await after($, on, [["sed -i 's/1/2/' src/a.ts; ls # later: a; npm test", 'a.ts']])).toBe('unchecked')
+  })
   test('a commit has what was written before it', async ($, on) => {
     const commands: [string, string][] = [
       ["npm test; sed -i 's/1/2/' src/a.ts; git commit -qam x; npm test | tail -1", '3 passed\n1 failed'],

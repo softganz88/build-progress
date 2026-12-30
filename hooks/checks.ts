@@ -16,11 +16,12 @@ const RUNNERS = [
   /^((ba|z)?sh|python3?(\s+-[A-Za-z]+)*|node)?\s*([\w./~${}-]*\/)?(tests?|e2e)\/([\w.-]+\/)*((run|smoke|e2e|scenarios?|acceptance|dry[-_]?run)(?![a-z])|[\w-]*(test|check))[\w-]*\.(sh|py|m?js|ts)\b(?!.*\s\S+\.(sh|py|m?js|ts)\b)/,
 ]
 
-/** The command without what it only quotes: heredoc bodies, and separators inside quotes. */
+/** The command without its comments and what it only quotes: heredoc bodies, and separators inside quotes. */
 const bare = (command: string): string =>
   command
     .replace(/<<-?\s*(['"]?)(\w+)\1([^\n]*)\n(?:[\s\S]*?\n)??[ \t]*\2(?=\n|$)/g, '$3')
-    .replace(/"(?:\\.|[^"\\])*"|'[^']*'/g, quoted => quoted.replace(/[;&|<>\n]/g, ' '))
+    // A "#" may stand in quotes inside `"$(…)"`: no comment then.
+    .replace(/"(?:\\.|[^"\\])*"|\$'(?:\\.|[^'\\])*'|'[^']*'|(?<![^\s;&|()])#(?![^\n]*[)`][^\n]*")[^\n]*/g, text => (text.startsWith('#') ? '' : text.replace(/[;&|<>\n]/g, ' ')))
 
 /** A quoted word without spaces is the same word without its quotes: `sh "/a/check.sh"`. */
 const unquoted = (text: string): string => text.replace(/(["'])([^\s"']+)\1/g, '$2')
