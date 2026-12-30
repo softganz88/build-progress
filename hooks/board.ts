@@ -1,6 +1,6 @@
 import type { Board, Claim, Mark, Save, Step } from '../types'
-import { checksIn, covers, isAbout, withNamed } from './checks'
-import type { Move, Verdict } from './checks'
+import { checksIn, covers, isAbout, isFile, isNotes, isSame, withNamed } from './checks'
+import type { Act, Move, Verdict } from './checks'
 
 export const EMPTY: Board = {
   tasks: [],
@@ -105,6 +105,13 @@ export const withOpen = (board: Board, now: number): Board => {
 export const withNotes = (board: Board, paths: string[], now: number): Board =>
   currentOf(board)?.checks.some(check => paths.some(path => isAbout(check, path))) ? withOpen(board, now) : board
 
+/** The checks that the current step has: those it names, or that passed since its last file change. None if it needs one anyway. */
+export const checkedBy = (board: Board): string[] => {
+  const step = currentOf(board)
+  const passes = board.passes.filter(p => p.at > ((step ? board.marks[step.id]?.openAt : board.looseAt) ?? 0))
+  return passes.length > 0 && step && step.checks.length > 0 ? step.checks : passes.map(p => p.command)
+}
+
 /** Takes in Claude's new list. A step that was reworded keeps its clock and what it still has to prove. */
 export const withTasks = (board: Board, tasks: Step[]): Board => {
   const [was, is] = [new Set(board.tasks.map(s => s.id)), new Set(tasks.map(s => s.id))]
@@ -147,6 +154,7 @@ export const withFailure = (board: Board, command: string, failedTests: number, 
   const isSameStep = board.failedAt > 0 && board.failedAt >= ((step && board.marks[step.id]?.startedAt) ?? 0)
   return {
     ...board,
+    failed: [...(board.failed ?? []), ...checksIn(command).map(check => ({ command: check, at: now }))].slice(-40),
     failing: [...new Set([...board.failing, ...checksIn(command)])],
     failedAt: now,
     failures: isSameStep ? board.failures + 1 : 1,
@@ -154,13 +162,12 @@ export const withFailure = (board: Board, command: string, failedTests: number, 
   }
 }
 
-const isSame = (path: string, file: string): boolean =>
-  path !== '' && (path === file || path.endsWith(`/${file}`) || file.endsWith(`/${path}`))
-
-/** Whether what was written is this file, or was in this folder before; "*" is all files that git had. */
-const isFile = (written: string, file: string): boolean =>
-  isSame(written.replace(/^new:/, ''), file) ||
-  (file === '*' ? !/^(stash$|new:)/.test(written) : file.startsWith('/') && written.startsWith(`${file}/`))
+/** The save with only the edits that `isKept` picks. */
+const withEdits = (save: Save, isKept: (edit: string, i: number) => boolean): Save => ({
+  ...save,
+  edits: save.edits.filter(isKept),
+  times: save.times?.filter((_, i) => isKept(save.edits[i] ?? '', i)),
+})
 
 const withSaves = (board: Board, change: (save: Save) => Save): Board => {
   const saves = Object.entries(board.saves ?? {}).map(([to, save]) => [to, change(save)] as const)
@@ -169,35 +176,85 @@ const withSaves = (board: Board, change: (save: Save) => Save): Board => {
 }
 
 /** Files were written: the code is no longer as it was in the copies. */
-export const withWrites = (board: Board, files: string[]): Board =>
+export const withWrites = (board: Board, files: string[], now: number): Board =>
   files.length === 0 ? board : withSaves(board, save => {
     const then = save.edits.length > 0 ? save : { ...save, failing: board.failing, failedAt: board.failedAt }
-    return { ...then, edits: [...save.edits, ...files] }
+    // When an older edit was made may not be known: then it counts as made now.
+    const times = save.times ?? save.edits.map(() => now)
+    return { ...then, edits: [...save.edits, ...files], times: [...times, ...files.map(() => now)] }
   })
 
 /**
- * Files were copied or put back. Once every change since a copy is undone, what fails is again
+ * What still fails when the changes made since `then` are undone and `rest` are left: not a check that had
+ * passed with just those. Undefined where that is not plain to see.
+ */
+const failingWith = (board: Board, rest: Save, then: number): string[] | undefined => {
+  const last = Math.max(...(rest.times ?? [Infinity]))
+  // A file whose path is not known may be the one that was put back.
+  if (last >= then || !rest.edits.every(edit => /^((new|made):)?\//.test(edit))) return undefined
+  return board.failing.filter(failing => {
+    const passedAt = board.passes.findLast(p => p.at < then && !p.isPast && p.command.split('; ').some(check => covers(check, failing)))?.at ?? 0
+    const isLater = (failed: { command: string; at: number }) =>
+      failed.at > passedAt && failed.at < then && (covers(failing, failed.command) || covers(failed.command, failing))
+    return passedAt <= last || (board.failed ?? []).some(isLater)
+  })
+}
+
+/**
+ * Files were copied, put back or deleted. Once every change since a copy is undone, what fails is again
  * what failed then; the step stays open, as no check has seen the code since.
  */
 export const withMoves = (board: Board, moves: Move[], now: number): Board =>
-  moves.reduce((b, { from, to, isKept, gone }) => {
-    const save = b.saves?.[from]
+  moves.reduce((b, { from, to, isKept, isDeleted, gone }) => {
+    const save = b.saves?.[isDeleted ? 'HEAD' : from]
     const countOf = (edits: string[]) => edits.filter(edit => isFile(edit, to)).length
-    const count = save && (save.from === '*' || isSame(save.from, to)) ? countOf(save.edits) : 0
+    const isOf = save && (isDeleted ? save.edits.find(edit => isFile(edit, to)) === `made:${to}` : save.from === '*' || isSame(save.from, to))
+    const count = save && isOf ? countOf(save.edits) : 0
     if (save && count > 0) {
       // A copy with the same changes to this file since is of the same file.
-      const undone = withSaves(withWrites(b, [to]), each => {
-        const edits = each.edits.slice(0, -1)
-        return countOf(edits) === count ? { ...each, edits: edits.filter(edit => !isFile(edit, to)) } : each
+      const undone = withSaves(withWrites(b, [to], now), each => {
+        const before = withEdits(each, (_, i) => i < each.edits.length - 1)
+        return countOf(before.edits) === count ? withEdits(before, edit => !isFile(edit, to)) : each
       })
-      const isUndone = undone.saves?.[from]?.edits.length === 0
-      const { failing, failedAt } = isUndone ? save : b
-      return withOpen({ ...undone, failing, failedAt, ...(failedAt === 0 && { failures: 0, failedTests: 0 }) }, now)
+      const rest = undone.saves?.[isDeleted ? 'HEAD' : from]
+      const then = save.times?.[save.edits.findIndex(edit => isFile(edit, to))] ?? now
+      const isUndone = rest?.edits.length === 0
+      const still = isUndone || !rest ? undefined : failingWith(b, rest, then)
+      const failing = isUndone ? save.failing : (still ?? b.failing)
+      const failedAt = isUndone ? save.failedAt : failing.length === 0 ? 0 : b.failedAt
+      const back = {
+        ...undone,
+        failing,
+        failedAt,
+        // What passed since then did so on code that is gone; so did what failed, where the code is as it was.
+        passes: b.passes.map(pass => (pass.at < then ? pass : { ...pass, isPast: true })),
+        ...((isUndone || still) && { failed: b.failed?.filter(failed => failed.at < then) }),
+        ...(failedAt === 0 && { failures: 0, failedTests: 0 }),
+      }
+      // Without a new file, such as a test made for one try, the code is no other than it was checked with.
+      return isDeleted ? back : withOpen(back, now)
     }
-    if (!isKept) return withWrites(b, [to])
+    if (!isKept) {
+      const written = withWrites(isNotes(to) || /(^|\/)docs\/.*\.(png|jpe?g|gif|webp)$/.test(to) ? b : withOpen(b, now), [to], now)
+      // Put back though no change is known, the file is as in this copy now, but it may differ from the others.
+      return save && isOf ? { ...written, saves: { ...written.saves, [from]: save } } : written
+    }
     const { [to]: _, ...saves } = b.saves ?? {}
-    const kept = { ...b, saves: { ...saves, [to]: { from, failing: b.failing, failedAt: b.failedAt, edits: [] } } }
-    return gone === undefined ? kept : withWrites(kept, [gone])
+    const kept = { ...b, saves: { ...saves, [to]: { from, failing: b.failing, failedAt: b.failedAt, edits: [], times: [] } } }
+    return gone === undefined ? kept : withWrites(kept, [gone], now)
+  }, board)
+
+/** What a command did and showed, in its order. */
+export const withActs = (board: Board, acts: Act[], failedTests: number, now: number): Board =>
+  acts.reduce((b, act, i) => {
+    const at = now + (i + 1) / 1000
+    if ('files' in act) return withWrites(withOpen(b, at), act.files, at)
+    if ('to' in act) return withMoves(b, [act], at)
+    return (
+      act.verdict === 'passed' ? withPass(b, act.checked, at)
+      : act.verdict === 'failed' ? withFailure(b, act.checked, failedTests, at)
+      : withOpen(b, at)
+    )
   }, board)
 
 export const withRunning = (board: Board, id: string, command: string, at: number): Board => ({

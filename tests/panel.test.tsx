@@ -18,7 +18,9 @@ const PLAN = 'mcp__ccd_turn__update_plan'
 /** Stands for the engine: files from `files`, tool answers from `answers`. */
 const engine = (on: On, files: Record<string, string> = {}, isIntroduced = true, root = '/p', cwd = root) => {
   const clock = mock.clock(on, { now: 1_000_000 })
-  const answers: Record<string, { text: string; isError?: true; takes?: number; result?: object }> = {}
+  type Answer = { text: string; isError?: true; takes?: number; result?: object }
+  // A list holds one answer for each time that the command runs.
+  const answers: Record<string, Answer | Answer[]> = {}
   mock.store(on, isIntroduced ? { isIntroduced: true } : {})
   on('command.register', () => ({ value: { command: 'progress' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
@@ -31,10 +33,17 @@ const engine = (on: On, files: Record<string, string> = {}, isIntroduced = true,
     return { value: { kind: 'file', size: text.length, mtimeMs: text.length, isLink: false } }
   })
   on('fs.read', (_, e) => ({ value: files[e.path.slice(3)] ?? '' }))
+  on('fs.exists', (_, e) => ({ value: files[e.path.slice(3)] !== undefined }))
+  on('fs.list', (_, e) => {
+    const inside = Object.keys(files).filter(file => `/p/${file}`.startsWith(`${e.path}/`)).map(file => `/p/${file}`.slice(e.path.length + 1))
+    const kindOf = (name: string) => (inside.includes(name) ? 'file' : 'dir') as 'file' | 'dir'
+    return { value: [...new Set(inside.map(file => file.split('/')[0] ?? ''))].map(name => ({ name, kind: kindOf(name), size: 100, mtimeMs: 0 })) as never }
+  })
   on('prompt.submit', (_, e) => ({ text: e.text }))
   let id = 0
   on('tool.call', async (_, e) => {
-    const said = answers[String((e as { command?: string }).command)] ?? { text: '' }
+    const known = answers[String((e as { command?: string }).command)] ?? answers[e.tool]
+    const said = (Array.isArray(known) ? known.shift() : known) ?? { text: '' }
     if (said.takes) await clock.advance(said.takes)
     if (said.isError) return { isError: true, result: said.text, text: said.text } as never
     if (e.tool === 'TaskCreate') return { result: { task: { id: String(++id), subject: '' } } } as never
@@ -319,8 +328,8 @@ test('plays its three states, then switches to live; finished phases open on a p
 })
 
 /** Runs tool calls and gives the state of each step, from its icon. */
-const played = async ($: Parameters<typeof call>[0] & { session: any; ui: any }, on: On, calls: [string, object?][], answers = {}, cwd = '/p') => {
-  const its = engine(on, {}, true, '/p', cwd)
+const played = async ($: Parameters<typeof call>[0] & { session: any; ui: any }, on: On, calls: [string, object?][], answers = {}, cwd = '/p', files: Record<string, string> = {}) => {
+  const its = engine(on, files, true, '/p', cwd)
   Object.assign(its.answers, answers)
   await $.session.start(START)
   const ui = await $.ui.mount({ ...pane(), surface: 'desktop' })
@@ -1452,5 +1461,368 @@ describe('a command that is a check only because a step names it', () => {
     expect(checksOf('the app opens with `npm run dev`')).toEqual([])
     const table = parseProgress('| Step | Status | Check |\n|---|---|---|\n| One | done | `node a.js \\| node b.js` |\n')
     expect(table.steps[0]?.checks).toEqual(['node a.js | node b.js'])
+  })
+})
+
+describe('a failure on code that is put back while other files stay changed', () => {
+  type Ran = { text: string; isError?: true }
+  type Did = [command: string, ran?: Ran] | [tool: 'Edit' | 'Write', file: string]
+  const [FAILED, PASSED]: [Ran, Ran] = [{ text: 'Exit code 1\n1 failed', isError: true }, { text: '3 passed' }]
+  const fails = (command = 'npm test'): Did => [command, FAILED]
+  const passes = (command = 'npm test'): Did => [command, PASSED]
+  const [SAVE, BREAK, BACK]: [Did, Did, Did] = [['cp src/a.ts /tmp/s/a.bak'], ["sed -i 's/1/2/' src/a.ts"], ['cp /tmp/s/a.bak src/a.ts']]
+  const OTHER: Did = ['Edit', 'src/b.ts']
+  const CHECKOUT: Did = ['git checkout -- src/a.ts']
+  /** How the step shows after these commands, when it is marked done; each can run several times. */
+  const after = async ($: any, on: On, did: Did[], files: Record<string, string> = {}) => {
+    const answers: Record<string, object[]> = { Write: did.map(() => ({ text: '', result: { type: 'create' } })) }
+    const calls = did.map(([command, ran]): [string, object] => {
+      if (typeof ran === 'string') return [command, { file_path: `/p/${ran}` }]
+      answers[command] = [...(answers[command] ?? []), ran ?? { text: '' }]
+      return bash(command)
+    })
+    return (await played($, on, [...RUN, START_1, ...calls, DONE_1], answers, '/p', files)).icons[0]
+  }
+  const CLEARED: [string, Did[]][] = [
+    ['from a copy made before the other change', [SAVE, OTHER, passes(), BREAK, fails(), BACK]],
+    ['by git', [OTHER, passes(), BREAK, fails(), CHECKOUT]],
+    ['a whole folder, with a new file beside the changes', [['Write', 'src/new.ts'], passes(), BREAK, fails(), ['git checkout -- src']]],
+    ['several times', [OTHER, passes(), BREAK, fails(), CHECKOUT, BREAK, fails(), CHECKOUT]],
+    ['after a broader check had passed', [OTHER, passes(), BREAK, fails('npm test -- a'), CHECKOUT]],
+  ]
+  for (const [name, did] of CLEARED)
+    test(`is cleared when the check had passed with those: ${name}`, async ($, on) => {
+      expect(await after($, on, did)).toBe('unchecked')
+    })
+  test('and the step then needs a check again', async ($, on) => {
+    expect(await after($, on, [OTHER, passes(), BREAK, fails(), CHECKOUT, passes()])).toBe('done')
+  })
+  const KEPT: [string, Did[]][] = [
+    ['no check had seen the other change', [OTHER, BREAK, fails(), CHECKOUT]],
+    ['it failed with the other change too', [OTHER, fails(), BREAK, fails(), CHECKOUT]],
+    ['it passed, and then failed with the other change', [OTHER, passes(), fails(), BREAK, fails(), CHECKOUT]],
+    ['only another kind of check had passed', [OTHER, passes('npm run lint'), BREAK, fails(), CHECKOUT]],
+    ['only a part of it had passed', [OTHER, passes('npm test -- b'), BREAK, fails(), CHECKOUT]],
+    ['the other file changed after that pass', [SAVE, passes(), BREAK, OTHER, fails(), BACK]],
+    ['both changed in one command', [OTHER, passes(), ["sed -i 's/1/2/' src/a.ts src/b.ts"], fails(), CHECKOUT]],
+    ['what is put back is older than what passed', [['Edit', 'src/a.ts'], OTHER, passes(), BREAK, fails(), CHECKOUT]],
+    ['what else changed is not known', [SAVE, ["python3 - <<'E'\nimport sys\nopen(sys.argv[1], 'w').write('x')\nE"], passes(), BREAK, fails(), BACK]],
+    ['another file is put back', [OTHER, passes(), BREAK, fails(), ['git checkout -- src/c.ts']]],
+  ]
+  for (const [name, did] of KEPT)
+    test(`stays when ${name}`, async ($, on) => {
+      expect(await after($, on, did)).toBe('failed')
+    })
+
+  describe('or in a new file that is deleted again', () => {
+    const PROBE = 'src/probe.test.ts'
+    const MADE = `cat > ${PROBE} <<'E'\n1\nE`
+    const RUN_IT = `npx vitest run ${PROBE}`
+    const GONE: [string, Did[]][] = [
+      ['made with a tool', [['Write', PROBE], fails(RUN_IT), [`rm ${PROBE}`]]],
+      ['made in the shell', [[MADE], fails(RUN_IT), [`rm -f ./${PROBE}`]]],
+      ['changed since', [['Write', PROBE], ['Edit', PROBE], fails(RUN_IT), [`rm ${PROBE}`]]],
+      ['all in one command', [[`${MADE}\n${RUN_IT} 2>&1 | tail -3; rm ${PROBE}`, { text: '1 failed' }]]],
+      ['and another file too, which is a change like any other', [['Write', PROBE], fails(), [`rm ${PROBE} src/a.ts`]]],
+      ['two of them', [['Write', PROBE], ['Write', 'src/other.test.ts'], fails(), [`rm ${PROBE} src/other.test.ts`]]],
+      ['beside a change that had passed', [OTHER, passes(), ['Write', PROBE], fails(RUN_IT), [`rm ${PROBE}`]]],
+    ]
+    for (const [name, did] of GONE)
+      test(`is cleared: ${name}`, async ($, on) => {
+        expect(await after($, on, did)).toBe('unchecked')
+      })
+    const STAYS: [string, Did[], Record<string, string>?][] = [
+      ['the file was there before', [[MADE], fails(RUN_IT), [`rm ${PROBE}`]], { [PROBE]: '1' }],
+      ['another file is deleted', [['Write', PROBE], fails(), ['rm src/a.ts']], { 'src/a.ts': '1' }],
+      ['it is written again after that', [[`echo 1 > ${PROBE}; ${RUN_IT}; rm ${PROBE}; echo 2 > ${PROBE}`, { text: '1 failed' }]]],
+      ['its whole folder is deleted', [['Write', PROBE], fails(), ['rm -rf src']], { 'src/a.ts': '1' }],
+      ['another change had not passed', [OTHER, ['Write', PROBE], fails(RUN_IT), [`rm ${PROBE}`]]],
+      ['another file changed after it', [['Write', PROBE], OTHER, fails(), [`rm ${PROBE}`]]],
+      ['it could not be deleted', [['Write', PROBE], fails(RUN_IT), [`rm ${PROBE}`, { text: 'Exit code 1\nrm: cannot remove', isError: true }]]],
+    ]
+    for (const [name, did, files] of STAYS)
+      test(`stays when ${name}`, async ($, on) => {
+        expect(await after($, on, did, files)).toBe('failed')
+      })
+  })
+
+  describe('and another check follows in the same command', () => {
+    const [CHANGE, UNDO] = ["sed -i 's/1/2/' src/a.ts", 'git checkout -q -- src/a.ts']
+    const run = async ($: any, on: On, command: string, text: string, isError?: true) => after($, on, [[command, isError ? { text, isError } : { text }]])
+    const COUNTS: [string, string, string][] = [
+      ['by how the command ended', `${CHANGE}; npm test; ${UNDO}; npm run lint`, '1 failed'],
+      ['by the exit code it printed', `${CHANGE}; npm test | tail -1; ${UNDO}; npm run lint > l.txt; echo "lint=$?"; tail -3 l.txt`, '1 failed\nlint=0\nok'],
+      ['under its own title', `${CHANGE}; npm test | tail -1; ${UNDO}; echo "== put back"; npm run lint | tail -2`, '1 failed\n== put back\n0 errors'],
+      ['as cargo says that it finished', `${CHANGE}; cargo test | tail -1; ${UNDO}; cargo build 2>&1 | tail -1`, 'test result: FAILED. 0 passed; 1 failed\n    Finished `dev` profile in 1s'],
+      ['as cargo stops at the first failure', `${CHANGE}; cargo test a | grep "test result"; ${UNDO}; cargo test b | grep "test result"`, 'test result: FAILED. 0 passed; 1 failed\ntest result: ok. 1 passed; 0 failed'],
+      ['from a copy', `cp src/a.ts /tmp/s/a.bak; ${CHANGE}; npm test; cp /tmp/s/a.bak src/a.ts; npm run lint`, '1 failed'],
+      ['after a new file is deleted', "cat > src/p.test.ts <<'E'\n1\nE\nnpx vitest run src/p.test.ts; rm src/p.test.ts; npm run lint", '1 failed'],
+    ]
+    for (const [name, command, text] of COUNTS)
+      test(`that one counts: ${name}`, async ($, on) => {
+        expect(await run($, on, command, text)).toBe('done')
+      })
+    test('but the first one does not, also when it passed', async ($, on) => {
+      const files: Record<string, string> = { 'WORK.md': '- [~] One (check: `npm test`)\n- [ ] Two\n' }
+      const { clock, answers } = engine(on, files)
+      const command = `${CHANGE}; npm test; ${UNDO}; npm run lint`
+      answers[command] = { text: '3 passed' }
+      await $.session.start(START)
+      const ui = await $.ui.mount({ ...pane(), surface: 'desktop' })
+      await clock.advance(1100)
+      await call($, 'Bash', { command })
+      files['WORK.md'] = '- [x] One (check: `npm test`)\n- [ ] Two\n\n'
+      await clock.advance(2100)
+      expect((await ui.findAll({ type: 'Svg' })).slice(2).map((s: any) => String(s.props.alt))[0]).toBe('unchecked')
+      await ui.unmount()
+    })
+    const NOT: [string, string, string, true?][] = [
+      ['it failed', `${CHANGE}; npm test; ${UNDO}; npm run lint`, 'Exit code 1\n1 failed', true],
+      ['it failed under its own title', `${CHANGE}; npm test | tail -1; ${UNDO}; echo "== put back"; npm run lint | tail -2`, '1 failed\n== put back\n2 errors'],
+      ['its exit code says it failed', `${CHANGE}; npm test | tail -1; ${UNDO}; npm run lint > l.txt; echo "lint=$?"`, '1 failed\nlint=1'],
+      ['its result is hidden', `${CHANGE}; npm test; ${UNDO}; npm run lint | tail -2`, '1 failed\nx'],
+      ['it is a script, which may say so only in words', `${CHANGE}; npm test; ${UNDO}; ./check.sh`, '1 failed'],
+      ['the file may not have been put back', `${CHANGE}; npm test && ${UNDO}; npm run lint`, '1 failed'],
+      ['putting it back failed', `cp src/a.ts /tmp/s/a.bak; ${CHANGE}; npm test; cp /tmp/s/a.bak src/a.ts; npm run lint`, '1 failed\ncp: cannot stat x'],
+      ['another file is put back', `${CHANGE}; npm test; git checkout -- src/b.ts; npm run lint`, '1 failed'],
+      ['another file was changed too', `${CHANGE}; sed -i 's/1/2/' src/b.ts; npm test; ${UNDO}; npm run lint`, '1 failed'],
+    ]
+    const REAL: [string, string][] = [
+      ['a file is changed and put back', `npm test; ${CHANGE}; npm run lint; ${UNDO}`],
+      ['a new file is made and deleted', "npm test; cat > src/p.test.ts <<'E'\n1\nE\nnpx vitest run src/p.test.ts; rm src/p.test.ts"],
+      ['a file is changed and put back, and another check runs', `npm test; ${CHANGE}; npm run lint; ${UNDO}; npm run build`],
+      ['a script changes a file, after which it is put back', `npm test; python3 - <<'E'\nopen('src/a.ts', 'w').write('x')\nE\nnpm run lint; ${UNDO}; npm run build`],
+    ]
+    for (const [name, command] of REAL)
+      test(`stays when the first check fails before ${name}`, async ($, on) => {
+        expect(await run($, on, command, '1 failed\n0 errors')).toBe('failed')
+      })
+    const SHOWN: [string, string, string][] = [
+      ['by its result', `cargo test a | grep "test result"; ${CHANGE}; cargo test a | grep "test result"; ${UNDO}`, 'test result: ok. 1 passed; 0 failed\ntest result: FAILED. 0 passed; 1 failed'],
+      ['by its exit code', `npm test > t.txt; echo "test=$?"; ${CHANGE}; npm test | tail -1; ${UNDO}`, 'test=0\n1 failed'],
+      ['before a title', `npm test | tail -1; echo "== without the fix"; ${CHANGE}; npm test | tail -1; ${UNDO}`, '3 passed\n== without the fix\n1 failed'],
+      ['as a build that finished', `cargo build 2>&1 | tail -1; ${CHANGE}; cargo test a | tail -1; ${UNDO}`, '    Finished `dev` profile in 1s\ntest result: FAILED. 0 passed; 1 failed'],
+    ]
+    for (const [name, command, text] of SHOWN)
+      test(`is cleared when the check had passed before the change: ${name}`, async ($, on) => {
+        expect(await run($, on, command, text)).toBe('unchecked')
+      })
+    test('stays when it failed both before the change and with it', async ($, on) => {
+      const command = `cargo test | grep "test result"; ${CHANGE}; cargo test | grep "test result"; ${UNDO}`
+      const text = 'test result: ok. 9 passed; 0 failed\ntest result: FAILED. 0 passed; 1 failed\ntest result: FAILED. 0 passed; 1 failed'
+      expect(await run($, on, command, text)).toBe('failed')
+    })
+    test('stays when only a build of the changed code is seen to end well', async ($, on) => {
+      const command = `${CHANGE}; cargo test | tail -1; cargo build 2>&1 | tail -1; ${UNDO}; cargo build 2>&1 | tail -1`
+      const text = 'test result: FAILED. 0 passed; 1 failed\n    Finished `dev` profile in 1s\nwarning: build failed, waiting for other jobs to finish...'
+      expect(await run($, on, command, text)).toBe('failed')
+    })
+    for (const [name, command, text, isError] of NOT)
+      test(`stays when ${name}`, async ($, on) => {
+        expect(await run($, on, command, text, isError)).toBe('failed')
+      })
+  })
+
+  describe('or only in an old log that the command shows first', () => {
+    const LOG = { 'old.log': 'start\nTests  2 failed\n' }
+    const shown = (command: string, text: string, files: Record<string, string> = LOG) => async ($: any, on: On) => after($, on, [['Edit', 'a.ts'], [command, { text }]], files)
+    test('is none: all of it', async ($, on) => {
+      expect(await shown('cat old.log; npm test | tail -1', 'start\nTests  2 failed\nTests  3 passed')($, on)).toBe('done')
+    })
+    test('its end', async ($, on) => {
+      expect(await shown('cd /p && tail -n 1 old.log; npm test | tail -1', 'Tests  2 failed\nTests  3 passed')($, on)).toBe('done')
+    })
+    test('its start', async ($, on) => {
+      expect(await shown('head -2 old.log; npm test | tail -1', 'start\nTests  2 failed\nTests  3 passed')($, on)).toBe('done')
+    })
+    const STAYS: [string, string, string, Record<string, string>?][] = [
+      ['the check says it too', 'tail -1 old.log; npm test | tail -1', 'Tests  2 failed\nTests  2 failed'],
+      ['the check fails with another number', 'tail -1 old.log; npm test | tail -1', 'Tests  2 failed\nTests  1 failed'],
+      ['the log is not what was shown', 'cat old.log; npm test | tail -1', 'Tests  2 failed\nTests  3 passed'],
+      ['the log is that of this check', 'npm test > old.log; cat old.log; npm run lint | tail -1', 'start\nTests  2 failed\n0 errors'],
+      ['something may have written it just now', './run-all; cat old.log; npm test | tail -1', 'start\nTests  2 failed\nTests  3 passed'],
+      ['the log is not there', 'cat old.log; npm test | tail -1', 'start\nTests  2 failed\nTests  3 passed', {}],
+    ]
+    for (const [name, command, text, files] of STAYS)
+      test(`but stays when ${name}`, async ($, on) => {
+        expect(await shown(command, text, files)($, on)).toBe('failed')
+      })
+  })
+})
+
+describe('notes that a test opens itself need its check again when they change', () => {
+  const READS = "const text = readFileSync('README.md', 'utf8')\n"
+  /** A step that passed its check, after which a notes file changes. */
+  const after = async ($: any, on: On, files: Record<string, string>, check = 'npm test', note = 'README.md') => {
+    const calls = [...RUN, START_1, EDIT, bash(check), ['Edit', { file_path: `/p/${note}` }] as [string, object], DONE_1]
+    return (await played($, on, calls, { [check]: { text: '3 passed' } }, '/p', files)).icons[0]
+  }
+  const OPENS: [string, Record<string, string>, string?, string?][] = [
+    ['a test', { 'test/readme.test.js': READS }],
+    ['by a path', { 'src/a/readme.test.ts': "const url = new URL('../../README.md', import.meta.url)" }],
+    ['in Python', { 'tests/test_docs.py': "text = (ROOT / 'docs/use.md').read_text()" }, 'pytest', 'docs/use.md'],
+    ['in Rust', { 'crates/app/tests/docs.rs': 'const TEXT: &str = include_str!("../../../README.md");' }, 'cargo test'],
+    ['by joined names', { 'tests/docs.rs': 'let text = fs::read_to_string(root().join("docs").join("use.md")).unwrap();' }, 'cargo test', 'docs/use.md'],
+    ['a script that looks for the word "saved" in them', { 'check.sh': 'grep -q "the saved theme" docs/use.md\ngrep -q "^S1:" docs/use.md\n' }, './check.sh', 'docs/use.md'],
+    ['a script that the check names', { 'scripts/check-docs.sh': '#!/bin/sh\ngrep -q "## Use" README.md\n' }, 'sh scripts/check-docs.sh'],
+    ['a script among those the check runs', { 'check.sh': 'for t in tests/*.sh; do sh "$t"; done', 'tests/docs.sh': 'grep -q Use README.md\n' }, './check.sh'],
+    ['by a name of its own', { 'tests/docs.rs': 'const NOTES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/README.md");' }, 'cargo test'],
+    ['a script behind npm test', { 'package.json': '{"scripts":{"test":"node tools/docs.mjs"}}', 'tools/docs.mjs': READS }],
+  ]
+  for (const [name, files, check, note] of OPENS)
+    test(`${name}`, async ($, on) => {
+      expect(await after($, on, files, check, note)).toBe('unchecked')
+    })
+  const NOT: [string, Record<string, string>, string?, string?][] = [
+    ['no test names it', { 'test/a.test.js': "readFileSync('LICENSE')" }],
+    ['another file of that name ending', { 'test/a.test.js': "readFileSync('OLD-README.md')" }],
+    ['a test writes one of its own', { 'test/a.test.js': "writeFileSync(join(dir, 'README.md'), '# hi')\nexpect(readFileSync(join(dir, 'README.md'))).toBe(1)" }],
+    ['only a comment on Rust code names it', { 'src/lib.rs': '//! Reads the form (see `docs/README.md`).\n/// Opens what README.md says.\nfn a() {}' }, 'cargo test'],
+    ['it is only a word in a list', { 'src/find.rs': 'assert!(rank("read", "README.md", "spread.md"));' }, 'cargo test'],
+    ['only a script in the tests folder names it, which this check does not run', { 'tests/bench.sh': 'cat docs/README.md\n' }, 'cargo test'],
+    ['a Python test writes one of its own', { 'tests/test_a.py': '(tmp / "README.md").write_text("# hi")\nassert (tmp / "README.md").read_text()' }, 'pytest'],
+    ['a script writes one of its own', { 'check.sh': 'echo hi > "$T/README.md"\ngrep -q hi "$T/README.md"\n' }, './check.sh'],
+    ['only a comment names it', { 'test/a.test.js': "// See README.md, or open('README.md')\ntest('x')" }],
+    ['the check runs no tests', { 'test/readme.test.js': READS }, 'npm run lint'],
+    ['only other code names it', { 'src/release.js': READS }],
+    ['it is in a package', { 'node_modules/x/test/readme.test.js': READS }],
+  ]
+  for (const [name, files, check, note] of NOT)
+    test(`but not when ${name}`, async ($, on) => {
+      expect(await after($, on, files, check, note)).toBe('done')
+    })
+  test('and the check then completes the step', async ($, on) => {
+    const calls = [...RUN, START_1, EDIT, bash('npm test'), ['Edit', { file_path: '/p/README.md' }] as [string, object], bash('npm test'), DONE_1]
+    expect((await played($, on, calls, { 'npm test': { text: '3 passed' } }, '/p', { 'test/readme.test.js': READS })).icons[0]).toBe('done')
+  })
+})
+
+describe('a command counts in its own order', () => {
+  const after = async ($: any, on: On, commands: [string, string][]) => {
+    const answers = Object.fromEntries(commands.map(([command, text]) => [command, { text }]))
+    return (await played($, on, [...RUN, START_1, ...commands.map(([command]) => bash(command)), DONE_1], answers)).icons[0]
+  }
+  const NOT_SEEN: [string, string][] = [
+    ['sed', "npm test; sed -i 's/1/2/' src/a.ts"],
+    ['a new file', 'npm test 2>&1 | tail -3; echo 1 > src/b.ts'],
+    ['a copy of another file', 'npm test; cp /tmp/s/new.ts src/a.ts'],
+    ['another branch', 'npm test; git switch old'],
+    ['a patch', 'npm test; git apply a.patch'],
+    ['put back by git', 'npm test; git checkout -- src/a.ts'],
+    ['a script', "npm test && python3 - <<'E'\nopen('src/a.ts', 'w').write('x')\nE"],
+  ]
+  for (const [name, command] of NOT_SEEN)
+    test(`code changed after its check needs another: ${name}`, async ($, on) => {
+      expect(await after($, on, [[command, '3 passed']])).toBe('unchecked')
+    })
+  const SEEN: [string, string][] = [
+    ['before it', "sed -i 's/1/2/' src/a.ts; npm test"],
+    ['by a script before it, and another script only reads after it', "python3 - <<'E'\nopen('src/a.ts', 'w').write('x')\nE\nnpm test\npython3 - <<'E'\nprint(open('src/a.ts').read())\nE"],
+    ['before a function that checks it is called', "t(){\nnpm test\n}\nsed -i 's/1/2/' src/a.ts\nt"],
+    ['only notes after it', 'npm test; echo done >> notes.txt; cp out.png /tmp/x.png'],
+    ['not at all, by git that only looks or names a branch', 'npm test; git switch -c next; git merge-base --is-ancestor a main; git apply --stat a.patch'],
+    ['only pictures for the docs after it', 'npm test; cp target/a.png docs/a.png; cd $S/try && rm -f *'],
+    ['in a new file that is deleted again', "npm test; echo 1 > src/p.ts; node src/p.ts; rm src/p.ts"],
+  ]
+  for (const [name, command] of SEEN)
+    test(`and else it does not: changed ${name}`, async ($, on) => {
+      expect(await after($, on, [[command, '3 passed']])).toBe('done')
+    })
+  test('a temporary test that passed and is deleted leaves the step done', async ($, on) => {
+    const commands: [string, string][] = [["sed -i 's/1/2/' src/a.ts; npm test", '3 passed'], ["echo 1 > src/p.test.ts; npx vitest run src/p.test.ts", '1 passed'], ['rm src/p.test.ts', '']]
+    expect(await after($, on, commands)).toBe('done')
+  })
+  const PIPED: [string, string, string][] = [
+    ['done', 'before', "./a_10_b.sh | grep -v x | grep ok; sed -i 's/1/2/' src/a.ts; ./a_10_b.sh | grep -v x | grep ok"],
+    ['unchecked', 'after', "./a_10_b.sh | grep -v x | grep ok; sed -i 's/1/2/' src/a.ts"],
+  ]
+  for (const [shown, when, command] of PIPED)
+    test(`a named check of several parts, and a change ${when} it`, async ($, on) => {
+      const files: Record<string, string> = { 'WORK.md': '- [~] One (check: `./a_10_b.sh | grep -v x | grep ok`)\n- [ ] Two\n' }
+      const { clock, answers } = engine(on, files)
+      answers[command] = { text: 'ok' }
+      await $.session.start(START)
+      const ui = await $.ui.mount({ ...pane(), surface: 'desktop' })
+      await clock.advance(1100)
+      await call($, 'Bash', { command })
+      files['WORK.md'] = '- [x] One (check: `./a_10_b.sh | grep -v x | grep ok`)\n- [ ] Two\n\n'
+      await clock.advance(2100)
+      expect((await ui.findAll({ type: 'Svg' })).slice(2).map((s: any) => String(s.props.alt))[0]).toBe(shown)
+      await ui.unmount()
+    })
+  test('each check is about the code at its time', async ($, on) => {
+    const files: Record<string, string> = { 'WORK.md': '- [~] One (check: `npm test`)\n- [ ] Two\n' }
+    const { clock, answers } = engine(on, files)
+    const command = "npm test; sed -i 's/1/2/' src/a.ts; npm run lint"
+    answers[command] = { text: '3 passed\n0 errors' }
+    await $.session.start(START)
+    const ui = await $.ui.mount({ ...pane(), surface: 'desktop' })
+    await clock.advance(1100)
+    await call($, 'Bash', { command })
+    files['WORK.md'] = '- [x] One (check: `npm test`)\n- [ ] Two\n\n'
+    await clock.advance(2100)
+    expect((await ui.findAll({ type: 'Svg' })).slice(2).map((s: any) => String(s.props.alt))[0]).toBe('unchecked')
+    await ui.unmount()
+  })
+  const OTHER_FILE: [string, string][] = [
+    ['by git', "sed -i 's/1/2/' src/a.ts; npm test | tail -1; git checkout -- src/b.ts"],
+    ['from a copy', "sed -i 's/1/2/' src/a.ts; npm test | tail -1; cp /tmp/s/b.bak src/b.ts"],
+    ['after only a copy was made', 'cp src/a.ts /tmp/s/a.bak; npm test | tail -1; git checkout -- src/b.ts'],
+  ]
+  for (const [name, command] of OTHER_FILE)
+    test(`a failure stays when another file is put back ${name}`, async ($, on) => {
+      expect(await after($, on, [[command, '1 failed']])).toBe('failed')
+    })
+  const SAME: [string, string][] = [
+    ['a script changed it', 'python3 /tmp/s/break.py; npm test | tail -1; git checkout -- src/a.ts'],
+    ['it is named by a variable', 'sed -i "s/1/2/" $F; npm test | tail -1; git checkout -- src/a.ts'],
+    ['its copy is in the build folder', "cp src/a.ts target/a.narrow; sed -i 's/1/2/' src/a.ts; npm test | tail -1; cp target/a.narrow src/a.ts"],
+    ['its copy has a name of two words', "cp src/a.ts /tmp/s/a.ts.pre-break; sed -i 's/1/2/' src/a.ts; npm test | tail -1; cp /tmp/s/a.ts.pre-break src/a.ts"],
+    ['git asks about each change', "sed -i 's/1/2/' src/a.ts; npm test | tail -1; git checkout -p -- src/a.ts; sed -i 's/2/1/' src/a.ts"],
+    ['a function changes, checks and puts back', "cp src/a.ts /tmp/s/a.bak\nt(){ npm test | tail -1; cp /tmp/s/a.bak src/a.ts; }\nsed -i 's/1/2/' src/a.ts; t one\nsed -i 's/1/3/' src/a.ts; t two"],
+    ['its folder is put back', "sed -i 's/1/2/' src/a.ts; npm test | tail -1; git checkout -- src"],
+  ]
+  for (const [name, command] of SAME)
+    test(`but not when it may be the same: ${name}`, async ($, on) => {
+      expect(await after($, on, [[command, '1 failed']])).toBe('unchecked')
+    })
+  const STAYS: [string, [string, string][]][] = [
+    ['checks run at the same time', [
+      ["npm test > $t/a 2>&1 & npm run lint > $t/b 2>&1 & wait; cat $t/b $t/a", '0 errors\n1 failed'],
+      ['npm run lint', '0 errors'],
+    ]],
+    ['a file that had not changed is put back twice', [
+      ['git commit -qam x; git checkout -- src/b.ts', ''],
+      ['npm test | tail -1', '1 failed'],
+      ['git checkout -- src/b.ts', ''],
+    ]],
+    ['or from its copy', [
+      ["sed -i 's/1/2/' src/b.ts; cp src/a.ts /tmp/s/a.bak; npm run lint | tail -1; cp /tmp/s/a.bak src/a.ts; npm test | tail -1", '0 errors\n1 failed'],
+      ["sed -i 's/1/2/' src/a.ts", ''],
+      ['cp /tmp/s/a.bak src/a.ts', ''],
+    ]],
+    ['the change was committed before its file is put back', [
+      ["sed -i 's/1/2/' src/a.ts; npm test | tail -1; git commit -qam x; git checkout -- src/a.ts; npm run lint | tail -1", '1 failed\n0 errors'],
+      ['npm run lint', '0 errors'],
+    ]],
+    ['only the first of two checks before a change is seen to pass', [
+      ["npm test | tail -1; npm run lint | tail -1; sed -i 's/1/2/' src/a.ts; npm test | tail -1", '3 passed\n2 errors\n3 passed'],
+      ['npm test', '3 passed'],
+    ]],
+    ['the tests that fail before a change only compiled', [
+      ["cargo test 2>&1 | tail -9; sed -i 's/1/2/' src/a.rs; cargo clippy 2>&1 | tail -1", 'Finished `test` profile\ntest result: FAILED. 1 passed; 1 failed\n    Finished `dev` profile'],
+    ]],
+  ]
+  for (const [name, commands] of STAYS)
+    test(`a failure stays when ${name}`, async ($, on) => {
+      expect(await after($, on, commands)).toBe('failed')
+    })
+  test('a commit has what was written before it', async ($, on) => {
+    const commands: [string, string][] = [
+      ["npm test; sed -i 's/1/2/' src/a.ts; git commit -qam x; npm test | tail -1", '3 passed\n1 failed'],
+      ["sed -i 's/2/3/' src/b.ts", ''],
+      ['git checkout -- .', ''],
+    ]
+    expect(await after($, on, commands)).toBe('failed')
   })
 })

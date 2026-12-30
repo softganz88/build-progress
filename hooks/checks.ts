@@ -53,7 +53,11 @@ export const checksNamed = (command: string): string[] => [
 ]
 
 /** The name of a check that is one only because a step names it: a script's, so it stands only for itself. */
-const nameOf = (check: string): string => `named/${check.replace(/\W/g, c => `_${c.charCodeAt(0)}_`)}_check_.sh`
+const nameOf = (check: string): string => `named/${check.replace(/[\W_]/g, c => `_${c.charCodeAt(0)}_`)}_check_.sh`
+
+/** The check that such a name in a command stands for. */
+const namedIn = (part: string): string | undefined =>
+  /\bnamed\/(\w+)_check_\.sh/.exec(part)?.[1]?.replace(/_(\d+)_/g, (_, code) => String.fromCharCode(Number(code)))
 
 /** The command with such checks under their names, where it runs one as it is written in the plan. */
 export const withNamed = (command: string, checks: string[]): string => {
@@ -78,9 +82,11 @@ export const isAbout = (check: string, path: string): boolean =>
       return `/${path}`.endsWith(`/${word}`) || (word !== '' && path.startsWith(`${word}/`)) || (/^[/~]/.test(word) && word.endsWith(`/${path}`))
     })
 
+const SCRIPT = /\.(sh|py|m?js|ts)$/
+
 /** Checks of one kind stand in for each other, if one tool runs them; a script file stands only for itself. */
 const kindOf = (runner: string): string =>
-  /\.(sh|py|m?js|ts)$/.test(runner) ? runner
+  SCRIPT.test(runner) ? runner
   : /^(npm|pnpm|yarn|bun|make|just|task|ninja)\s.*\b(verify|ci|all)$/.test(runner) ? 'all'
   : /\bfmt\b|prettier/.test(runner) ? 'format'
   : /lint|clippy|biome|ruff|shellcheck/.test(runner) ? 'lint'
@@ -313,6 +319,7 @@ const STASH = 'stash(?!\\s+(pop|apply|list|show|drop))'
 const POP = 'stash\\s+(pop|apply)'
 const isGit = (part: string, verbs: string): boolean => new RegExp(`^git\\s+(-C\\s+\\S+\\s+)?(${verbs})\\b`).test(part)
 const isCopy = (part: string): boolean => /^(cp|mv)\s/.test(part)
+const isDelete = (part: string): boolean => /^(git\s+)?rm\s(?!.*--cached\b)/.test(part)
 
 /** The name of a copy kept for later. */
 const BACKUP = /\b(bak|orig|good|keep|saved?|backup)\b/i
@@ -325,7 +332,8 @@ const stepsOf = (command: string): string[] =>
   shellParts(command).map(part => part.replace(/^[\s({]*((do|then|else)\s+)?/, ''))
 
 /** Whether a path is one of the project's own files, and not something built or a copy kept elsewhere. */
-const isOwnFile = (path: string): boolean => !isElsewhere(path) && !/(^|\/)(target|dist|build|node_modules)\//.test(path)
+const BUILT = /(^|\/)(target|dist|build|node_modules)(\/|$)/
+const isOwnFile = (path: string): boolean => !isElsewhere(path) && !BUILT.test(path)
 
 /** Whether the command changes files, checks them, and puts them back: its result is then about files that are gone. */
 const isPutBack = (command: string, isCounted: (path: string) => boolean): boolean => {
@@ -352,9 +360,9 @@ const isPutBack = (command: string, isCounted: (path: string) => boolean): boole
 
 /**
  * A file copied, or all files, "*", to or from the last commit ("HEAD") or "stash".
- * `isKept` is a copy for later; `gone` is what is no longer there after it.
+ * `isKept` is a copy for later; `gone` is what is no longer there after it. A file that `isDeleted` has no `from`.
  */
-export type Move = { from: string; to: string; isKept?: boolean; gone?: string }
+export type Move = { from: string; to: string; isKept?: boolean; isDeleted?: boolean; gone?: string }
 
 const movesOf = (part: string, folder: string, root: string): Move[] => {
   const whole = (path: string) => inFolder(path, folder, root)
@@ -363,8 +371,9 @@ const movesOf = (part: string, folder: string, root: string): Move[] => {
   if (isGit(part, POP)) return [{ from: 'stash', to: 'stash' }]
   if (isGit(part, 'reset') && !/\s--hard\b/.test(part)) return []
   if (isGit(part, 'reset') && /^(reset|HEAD)$/.test(wordsOf(part).at(-1) ?? '')) return [{ from: 'HEAD', to: '*' }]
-  // Any file may be another one after these.
-  if (isGit(part, 'switch|reset|merge|pull|rebase|cherry-pick|revert')) return [{ from: UNNAMED, to: UNNAMED }]
+  // Any file may be another one after these; not where a new branch begins here.
+  if (/\sswitch\s+(-c|--create)\s+\S+\s*$/.test(part)) return []
+  if (isGit(part, 'switch|reset|merge(?!-)|pull|rebase|cherry-pick|revert')) return [{ from: UNNAMED, to: UNNAMED }]
   if (isGit(part, 'checkout|restore')) {
     // `-p` asks about each change, so it may put back none.
     if (/\s-\w*b\b|\s--staged\b|\s(-p|--patch)\b/.test(part)) return []
@@ -376,40 +385,49 @@ const movesOf = (part: string, folder: string, root: string): Move[] => {
       (files === undefined ? isGit(part, 'restore') || words.every(word => /(\.\w+|\/|^\.)$/.test(word)) : /^(checkout|restore|HEAD)$/.test(wordsOf(head).at(-1) ?? ''))
     return isFromHead ? words.map(word => ({ from: 'HEAD', to: word === '.' && (folder === root || !folder.startsWith('/')) ? '*' : whole(word) })) : [{ from: UNNAMED, to: UNNAMED }]
   }
+  if (isDelete(part)) {
+    const isOwn = (path: string) => path !== '*' && !path.startsWith('$') && !isElsewhere(path, root) && !BACKUP.test(path) && !BUILT.test(path)
+    return wordsOf(part.replace(/^git\s+/, '')).slice(1).map(whole).filter(isOwn).map(to => ({ from: UNNAMED, to, isDeleted: true }))
+  }
   if (!isCopy(part)) return []
   const files = wordsOf(part).slice(1)
   const target = files.pop() ?? ''
   const isFolder = files.length > 1 || /(^|\/)\.{0,2}$/.test(target)
   return files.map(from => {
     // `cp a.ts $S`: a name without an ending is a folder's. `cp -r src/. $S` copies what is in it.
-    const isInside = !from.endsWith('/.') && (isFolder || (/\.\w+$/.test(from) && !/\.\w+$/.test(target)))
+    const isInside = !from.endsWith('/.') && (isFolder || (/\.\w+$/.test(from) && !/\.[\w-]+$/.test(target)))
     const to = isInside ? `${target.replace(/\/$/, '')}/${from.replace(/\/$/, '').split('/').pop()}` : target
     return {
       from: whole(from.replace(/\/\.$/, '')),
       to: whole(to),
-      isKept: isElsewhere(whole(to), root) || BACKUP.test(to),
+      isKept: isElsewhere(whole(to), root) || BACKUP.test(to) || BUILT.test(to),
       gone: part.startsWith('mv') ? whole(from) : undefined,
     }
   })
 }
 
-/** The copies that a command makes before its last check, and after it. */
-export const movesIn = (command: string, root = '', cwd = root, isFailed = false): { before: Move[]; after: Move[] } => {
+export const isSame = (path: string, file: string): boolean =>
+  path !== '' && (path === file || path.endsWith(`/${file}`) || file.endsWith(`/${path}`))
+
+/** Whether what was written is this file, or was in this folder before; "*" is all files that git had. */
+export const isFile = (written: string, file: string): boolean =>
+  isSame(written.replace(/^(new|made):/, ''), file) ||
+  (file === '*' ? !/^(stash$|(new|made):)/.test(written) : file.startsWith('/') && written.startsWith(`${file}/`))
+
+/** What each part of a command copies, puts back or deletes. */
+const movesBy = (command: string, root: string, cwd: string): Move[][] => {
   const parts = stepsOf(command)
-  const last = parts.findLastIndex(part => checkOf(part) !== null)
   // Git in a scratch folder, or in one that is not plain to see, is about another project.
   const isThere = (folder = '') => folder.includes('$') || isElsewhere(`${folder}/`, root)
   const folders = foldersOf(command, cwd, root)
-  const moves = parts.map((part, i) => {
+  return parts.map((part, i) => {
     const other = /^git\s+-C\s+(\S+)/.exec(unquoted(part))?.[1]
     const folder = other === undefined ? (folders[i] ?? '') : inFolder(other, folders[i] ?? '', root)
-    return part.startsWith('git') && isThere(folder) ? [] : movesOf(part, folder, root)
+    if (part.startsWith('git') && isThere(folder)) return []
+    // A file that is written again later is not gone.
+    const isAgain = (path: string) => parts.slice(i + 1).some(later => later.split('>').slice(1).some(to => to.includes(path.split('/').pop() ?? '')))
+    return movesOf(part, folder, root).filter(move => !move.isDeleted || !isAgain(move.to))
   })
-  const [before, after] = [moves.slice(0, Math.max(0, last)).flat(), moves.slice(last + 1).flat()]
-  // Without a check, a commit has what the command wrote; a copy is mostly made before a change.
-  if (last < 0) return { before: after.filter(move => move.to !== 'HEAD'), after: after.filter(move => move.to === 'HEAD') }
-  // What follows a failed check with `&&` did not run.
-  return { before, after: isFailed && parts[last + 1] === '&&' ? [] : after }
 }
 
 const isInBackground = (command: string): boolean => /(?<![&>])&(?![&>\d])/.test(bare(command))
@@ -440,33 +458,40 @@ const isSilentPass = (command: string, output: string): boolean =>
   !/>(?!&)/.test(command) &&
   checksIn(command).every(check => /^(types|lint|format)$/.test(kindOf(checkOf(check)?.runner ?? '')))
 
+const isBuild = (check: string): boolean => /^cargo\s(?!.*\bfmt\b)/.test(check) && kindOf(checkOf(check)?.runner ?? '') !== 'test'
+
 /** Cargo ends a build, a type check or a lint with "Finished" only when it succeeded: one for each. */
 const isFinished = (command: string, output: string): boolean => {
   const checks = checksIn(command)
   return (
     checks.length > 0 &&
-    checks.every(check => /^cargo\s(?!.*\bfmt\b)/.test(check) && kindOf(checkOf(check)?.runner ?? '') !== 'test') &&
+    checks.every(isBuild) &&
     (output.match(/^\s*Finished `/gm)?.length ?? 0) >= checks.length
   )
 }
 
 export type Verdict = 'passed' | 'failed' | 'unknown'
 
-/** What a check's run shows. Unknown is never a pass: it did not run, has not ended, or its result is hidden. */
-export const verdictOf = (command: string, ran: { text?: string; isError?: true; result?: unknown }): Verdict => {
-  const output = plain(ran.text)
+type Ran = { text?: string; isError?: true; result?: unknown }
+
+const hasEnded = (ran: Ran): boolean =>
   // An error without an exit code is a refused or stopped call, not a failed check.
-  if (ran.isError && !/^\s*Exit code \d/.test(output)) return 'unknown'
-  if (/\bnothing (was checked|to compare against)\b/.test(output)) return 'unknown'
+  !(ran.isError && !/^\s*Exit code \d/.test(plain(ran.text))) &&
+  !/\bnothing (was checked|to compare against)\b/.test(ran.text ?? '') &&
   // Started in the background, or moved there when it took too long.
-  if ((ran.result as { backgroundTaskId?: string } | undefined)?.backgroundTaskId !== undefined) return 'unknown'
+  (ran.result as { backgroundTaskId?: string } | undefined)?.backgroundTaskId === undefined
+
+/** What a check's run shows. Unknown is never a pass: it did not run, has not ended, or its result is hidden. */
+export const verdictOf = (command: string, ran: Ran, mayBeBack = true): Verdict => {
+  const output = plain(ran.text)
+  if (!hasEnded(ran)) return 'unknown'
   const isHidden = isExitHidden(command)
   if (ran.isError && !(isHidden && endsHarmlessly(command))) return 'failed'
   const exits = printedExits(command, output)
   const own = ownOutput(command, output)
   const isFailed = looksFailed(own, command) || exits.some(code => code !== null && code !== 0)
   // A failure can also come from a test's own file, spoiled on purpose; copying one elsewhere takes no pass away.
-  if (isPutBack(command, isFailed ? () => true : isOwnFile)) return 'unknown'
+  if (mayBeBack && isPutBack(command, isFailed ? () => true : isOwnFile)) return 'unknown'
   const isMended = isFailed && isLastRunPassed(command, output)
   if (isFailed && !isMended) return 'failed'
   // That a dry run ended is not enough: it has to say that it passed.
@@ -494,7 +519,7 @@ export const endOf = (text: string): { id: string; file: string; code: number | 
   return id && file ? { id, file, code: code === undefined ? null : Number(code) } : null
 }
 
-const isNotes = (path: string): boolean => /\.(md|log|txt)$/.test(path)
+export const isNotes = (path: string): boolean => /\.(md|log|txt)$/.test(path)
 
 /** The files that a part of a command changes with `sed -i`. */
 const sedFiles = (part: string): string[] => {
@@ -574,19 +599,27 @@ const scriptFiles = ({ text, args = '', before = '' }: Script, root = '', cwd = 
 
 export const scriptWrites = (script: Script, root = ''): boolean => scriptFiles(script, root).length > 0
 
-/** The project files that a shell command writes, as far as it names them; "new:" is before one that may be new. */
-export const filesWritten = (command: string, root = '', cwd = root, isLeftOut = isElsewhere): string[] => {
-  const folders = foldersOf(command, cwd, root)
-  return [
-    ...(/\b(git\s+apply|patch\s+-p)\b/.test(bare(command)) ? [UNNAMED] : []),
-    ...shellParts(command).flatMap((part, i) => {
-      const whole = (path: string) => inFolder(path, folders[i] ?? '', root)
-      const targets = [...part.matchAll(/(?:^|[^\d&>=-])(>{1,2})\s*["']?([^\s"'&;|>]+)/g)].filter(([, , target = '']) => !isLeftOut(target, root))
-      return [...sedFiles(part).filter(file => !isNotes(file) || !isLeftOut(file, root)).map(whole), ...targets.map(([, arrow, target = '']) => (arrow === '>' ? 'new:' : '') + whole(target))]
-    }),
-    ...scriptsIn(withTmp(command)).flatMap(script => scriptFiles(script, root, cwd, isLeftOut)),
-  ]
+/** The files that each part of a command writes, as far as it names them; "new:" is before one that may be new. */
+const writesBy = (command: string, root: string, cwd: string, isLeftOut = isElsewhere): string[][] => {
+  const [parts, folders] = [shellParts(command), foldersOf(command, cwd, root)]
+  const scripts = scriptsIn(withTmp(command)).map(script => ({
+    at: Math.min(partsOf(script.before ?? '').length, parts.length) - 1,
+    files: scriptFiles(script, root, cwd, isLeftOut),
+  }))
+  return parts.map((part, i) => {
+    const whole = (path: string) => inFolder(path, folders[i] ?? '', root)
+    const targets = [...part.matchAll(/(?:^|[^\d&>=-])(>{1,2})\s*["']?([^\s"'&;|>]+)/g)].filter(([, , target = '']) => !isLeftOut(target, root))
+    return [
+      ...(/\b(git\s+apply\b(?!\s+--(stat|numstat|summary|check)\b)|patch\s+-p)/.test(part) ? [UNNAMED] : []),
+      ...sedFiles(part).filter(file => !isNotes(file) || !isLeftOut(file, root)).map(whole),
+      ...targets.map(([, arrow, target = '']) => (arrow === '>' ? 'new:' : '') + whole(target)),
+      ...scripts.filter(({ at }) => at === i).flatMap(({ files }) => files),
+    ]
+  })
 }
+
+/** The project files that a shell command writes. */
+export const filesWritten = (command: string, root = '', cwd = root, isLeftOut = isElsewhere): string[] => writesBy(command, root, cwd, isLeftOut).flat()
 
 /** The notes among the files that a shell command writes. */
 export const notesWritten = (command: string, root = '', cwd = root): string[] =>
@@ -594,3 +627,204 @@ export const notesWritten = (command: string, root = '', cwd = root): string[] =
 
 /** Whether a shell command writes to project files. */
 export const writesFiles = (command: string, root = ''): boolean => filesWritten(command, root).length > 0
+
+/** What a command does to the code, or shows about it: it writes files, copies or puts back one, or checks the code as it is then. */
+export type Act = { files: string[] } | Move | { checked: string; verdict: Verdict }
+
+/** Checks of a command with no change between them, and what had been changed then that is not yet put back. */
+type Group = { from: number; to: number; changed: Set<string>; isOnChange: boolean }
+
+/** The text of a command's parts. */
+const textOf = (parts: string[], from: number, to = parts.length - 1): string => parts.slice(from, to + 1).join('')
+
+/** What the last checks of a command show, where that is plain to see; else unknown, as the output is that of all its checks. */
+const lastVerdict = (command: string, { from }: Group, before: Group, ran: Ran): Verdict => {
+  const [parts, output] = [partsOf(command), plain(ran.text)]
+  const rest = textOf(parts, from)
+  const [all, checks] = [checksIn(command), checksIn(rest)]
+  const exits = printedExits(command, output).slice(-checks.length)
+  if (exits.some(code => code !== null && code !== 0)) return 'failed'
+  if (exits.every(code => code === 0)) return 'passed'
+  // A script may say only in words that it failed.
+  if (!isExitHidden(rest)) return ran.isError ? 'failed' : checks.some(check => SCRIPT.test(checkOf(check)?.runner ?? '')) ? 'unknown' : 'passed'
+  const titled = splitAt(output, parts.slice(before.to + 1, from).map(titleOf).findLast(Boolean))
+  if (titled) return verdictOf(rest, { ...ran, text: titled[1] })
+  const lines = output.split('\n')
+  const failedAt = lines.findLastIndex(line => looksFailed(line, command))
+  if (failedAt < 0) return 'unknown'
+  const after = lines.slice(failedAt + 1).join('\n')
+  // Cargo stops at the first tests that fail, so what passed after them is of the next check.
+  const isNextTest = all.length === 2 && all.every(check => /^cargo\s+test\b(?!.*--no-fail-fast)/.test(check)) && /^test result: ok/m.test(after)
+  // A build of the changed code may have ended well too: then each has to say so.
+  const builds = all.slice(all.findLastIndex(check => !isBuild(check)) + 1)
+  return isNextTest || (builds.length >= checks.length && isFinished(builds.join('; '), after)) ? 'passed' : 'unknown'
+}
+
+/** Whether the first checks of a command, which then changes the code, are seen to pass. */
+const isFirstPassed = (command: string, { from, to }: Group, next: Group, ran: Ran): boolean => {
+  const [parts, output, all] = [partsOf(command), plain(ran.text), checksIn(command)]
+  const first = textOf(parts, from, to)
+  if (printedExits(command, output).slice(0, checksIn(first).length).every(code => code === 0)) return true
+  const titled = splitAt(output, parts.slice(to + 1, next.from).map(titleOf).find(Boolean))
+  if (titled) return verdictOf(first, { text: titled[0] }) === 'passed'
+  const builds = checksIn(first).filter(isBuild)
+  // Of several, one may have failed; and tests that only compiled have not passed.
+  if (checksIn(first).length - builds.length > 1) return false
+  const lines = output.split('\n')
+  const before = lines.slice(0, Math.max(0, lines.findIndex(line => looksFailed(line, command))))
+  // One that failed in both states says so as often as there are checks.
+  const isEachFailed = lines.filter(line => /^test result: FAILED/.test(line)).length >= all.length
+  const isBuilt = builds.length === checksIn(first).length && before.some(line => /^\s*Finished `/.test(line))
+  return !isEachFailed && (isBuilt || before.some(line => looksPassed(line) && !/^ok\b/.test(line)))
+}
+
+/** Whether a part of a command runs whatever the checks before it show: it does not follow one with `&&`. */
+const isSureToRun = (parts: string[], i: number): boolean => {
+  for (let at = i - 1; at > 0 && !/^[;\n]$/.test(parts[at] ?? ''); at -= 2) {
+    if (parts[at] === '||' || (parts[at] === '&&' && checkOf(parts[at - 1] ?? '') !== null)) return false
+  }
+  return true
+}
+
+/**
+ * What a command does and shows, in its order. `run` is the command with the checks that a step names, and `made` are
+ * the files that it made. Checks on a change that is put back later say nothing about the code as it is then.
+ */
+export const actsIn = (command: string, ran: Ran, run = command, root = '', cwd = root, made: string[] = []): Act[] => {
+  const [parts, output] = [partsOf(run), plain(ran.text)]
+  const last = parts.findLastIndex(part => checkOf(part) !== null)
+  const verdict = last < 0 ? 'unknown' : verdictOf(run, ran)
+  // A refused or stopped command did nothing that is known.
+  if (ran.isError && !/^\s*Exit code \d/.test(output)) return last < 0 ? [] : [{ checked: run, verdict }]
+
+  const writes = writesBy(command, root, cwd).map(files => files.map(file => (made.includes(file.replace(/^new:/, '')) ? file.replace(/^new:/, 'made:') : file)))
+  const each: Act[][] = movesBy(command, root, cwd).map((moves, i) => [...(writes[i]?.length ? [{ files: writes[i] }] : []), ...moves])
+  // A check that a step names is one part in `run`, whatever it is made of.
+  const sizes = parts.map(part => partsOf(namedIn(part) ?? '').length)
+  const acts = sizes.map((size, i) => {
+    const from = sizes.slice(0, i).reduce((sum, other) => sum + other, 0)
+    return each.slice(from, from + size).flat()
+  })
+  // Which command of several failed is not known without a check: it may be the copy.
+  if (last < 0) return acts.flat().filter(act => !ran.isError || 'files' in act)
+
+  // A function does what it does where it is called: what is written before that is written before its checks.
+  const names = [...bare(command).matchAll(/(?:^|[;\n&{])\s*(?:function\s+)?(\w+)\s*\(\)\s*\{/g)].map(([, name = '']) => name)
+  const called = parts.findLastIndex(part => names.some(name => new RegExp(`^\\s*${name}\\b(?!\\s*\\()`).test(part)))
+  if (called > last) {
+    const [done, after] = [acts.slice(0, called + 1).flat(), acts.slice(last + 1, called + 1).flat()]
+    const isBefore = (act: Act) => 'files' in act || !after.includes(act)
+    return [...done.filter(isBefore), { checked: run, verdict }, ...done.filter(act => !isBefore(act)), ...acts.slice(called + 1).flat()]
+  }
+
+  // After a failed check, a part may not run; one that copies something back may fail itself.
+  const mayStop = isInBackground(command) || /\bpipefail\b|\bset\s+-\w*e/.test(command) || /(^|[;\n])\s*(if|while|until|case)\b/.test(bare(command))
+  const isRefused = /^(cp|mv|rm|fatal): |^error: pathspec/m.test(output)
+  const isSure = (i: number) => !isRefused && (verdict !== 'failed' || groups.length === 0 || (!mayStop && isSureToRun(parts, i)))
+  const groups: Group[] = []
+  const changed = new Set<string>()
+  // The copies made here: of what, what had been changed then, and what since.
+  const copies = new Map<string, { from: string; was: string[]; since: Set<string> }>()
+  const note = (file: string) => [changed, ...[...copies.values()].map(copy => copy.since)].forEach(each => each.add(file))
+  let isNew = true
+  for (const [i, part] of parts.entries()) {
+    if (checkOf(part)) {
+      const group = groups.at(-1)
+      // What runs at the same time has no order.
+      if (group && (!isNew || isInBackground(command))) group.to = i
+      else groups.push({ from: i, to: i, changed: new Set(changed), isOnChange: changed.size > 0 })
+      isNew = false
+    }
+    for (const act of acts[i] ?? []) {
+      if ('files' in act) act.files.forEach(note)
+      if (!('to' in act)) {
+        isNew = true
+        continue
+      }
+      const { from, to, isKept, isDeleted, gone } = act
+      const [copied, isOfThis] = [copies.get(from), (file: string) => isFile(file, to)]
+      // A copy of the file as it still is changes nothing.
+      if (!isKept && copied && isSame(copied.from, to) && ![...copied.since].some(isOfThis)) continue
+      if (gone !== undefined) note(gone)
+      isNew ||= !isKept || gone !== undefined
+      if (isKept) {
+        copies.set(to, { from, was: [...changed], since: new Set(gone === undefined ? [] : [gone]) })
+        continue
+      }
+      const isBack =
+        isDeleted ? made.includes(to)
+        : copied ? (copied.from === '*' || isSame(copied.from, to)) && !copied.was.some(isOfThis)
+        : from === 'HEAD' || from === 'stash' || BACKUP.test(from)
+      if (!isBack) note(to)
+      else if (!isSure(i)) {
+        note(to)
+        acts[i] = (acts[i] ?? []).map(other => (other === act ? { files: [to] } : other))
+      } else {
+        const back = [...changed].filter(isOfThis)
+        // The code is then what the last check saw, if that is all that changed since, and it is known to be the same.
+        const since = acts.slice(last + 1, i).flat().filter(other => !('to' in other && other.isKept))
+        const isOnlyThis = since.length > 0 && since.every(other => 'files' in other && other.files.every(file => back.includes(file)))
+        if (i > last && isOnlyThis && (isDeleted || copied) && !back.some(file => groups.at(-1)?.changed.has(file))) {
+          for (let at = last + 1; at <= i; at++) acts[at] = (acts[at] ?? []).filter(other => 'to' in other && other.isKept)
+        }
+        for (const file of back) for (const each of [changed, ...(copied ? [copied.since] : []), ...groups.map(group => group.changed)]) each.delete(file)
+      }
+    }
+  }
+  // Each says what it does of the code at its time; only a pass, or a single run, is certain to be that of all.
+  const isGone = (group: Group) => group.isOnChange && group.changed.size === 0
+  const shownBy = groups.flatMap((group, i): { at: number; act: Act }[] => {
+    const [before, next, checked] = [groups[i - 1], groups[i + 1], textOf(parts, group.from, group.to)]
+    if (groups.length === 1) {
+      // Where all that changed is known, so is whether that is what was put back.
+      const isKnown = !parts.some(part => /^\s*(python3?|perl|patch|git\s+(apply|show|revert|checkout\s+-p))\b/.test(part)) && [...group.changed].every(file => /^((new|made):)?\//.test(file))
+      return [{ at: last, act: { checked: run, verdict: verdict === 'unknown' && isKnown && !isGone(group) ? verdictOf(run, ran, false) : verdict } }]
+    }
+    if (verdict === 'unknown') return next ? [] : [{ at: last, act: { checked: run, verdict } }]
+    if (verdict === 'passed') return [{ at: group.to, act: { checked, verdict } }]
+    if (isGone(group) || (!before && next && isFirstPassed(run, group, next, ran))) return []
+    const isPassed = before !== undefined && !next && (isLastRunPassed(run, output) || lastVerdict(run, group, before, ran) === 'passed')
+    return [{ at: group.to, act: { checked, verdict: isPassed ? 'passed' : 'failed' } }]
+  })
+  if (shownBy.length === 0) shownBy.push({ at: last, act: { checked: run, verdict: 'unknown' } })
+  const isFailed = shownBy.some(({ at, act }) => at === last && 'verdict' in act && act.verdict === 'failed')
+  // What follows a failed check with `&&` did not run.
+  const isCutOff = isFailed && parts[last + 1] === '&&'
+  return acts.flatMap((changes, i) => [...(i > last && isCutOff ? [] : changes), ...shownBy.flatMap(({ at, act }) => (at === i ? [act] : []))])
+}
+
+/** `cat x.log`, `head -4 x.log`, `tail -n +3`: how many lines, and of which file. */
+const SHOWS = /^(cat|head|tail)(?:\s+-n?\s*(\+?\d+))?(?:\s+([^\s<>-][^\s<>]*))?$/
+
+/** Which lines of a file such a part shows. */
+const linesBy = ([, name, count = '10']: RegExpExecArray) => (lines: string[]): string[] =>
+  name === 'cat' ? lines : name === 'head' ? lines.slice(0, Number(count)) : lines.slice(count.startsWith('+') ? Number(count) - 1 : -Number(count))
+
+/** The logs that a command shows before it prints or writes anything else, each with what it shows of the log's text. */
+export const logsShown = (command: string, root = '', cwd = root): { path: string; shownOf: (text: string) => string }[] => {
+  const [folders, shown] = [foldersOf(command, cwd, root), [] as ReturnType<typeof logsShown>]
+  const parts = stepsOf(command).map(part => unquoted(part).replace(/\s2>\s*(\/dev\/null|&1)/g, '').trim())
+  for (let i = 0; i < parts.length; i += 2) {
+    if (/^((cd|export|mkdir)\s[^>]*|\w+=[^\s>]*|)$/.test(parts[i] ?? '')) continue
+    const path = inFolder(SHOWS.exec(parts[i] ?? '')?.[3] ?? '', folders[i] ?? '', root)
+    if (!/^\/.*\.(log|txt|out|md)$/.test(path)) break
+    const from = i
+    while (parts[i + 1] === '|') i += 2
+    const steps = parts.slice(from, i + 1).filter((_, at) => at % 2 === 0).map(part => SHOWS.exec(part))
+    const known = steps.flatMap((step, at) => (step && (at === 0 || step[3] === undefined) ? [step] : []))
+    if (known.length < steps.length) break
+    shown.push({ path, shownOf: text => known.reduce<string[]>((lines, step) => linesBy(step)(lines), text.match(/[^\n]*\n|[^\n]+$/g) ?? []).join('') })
+  }
+  return shown
+}
+
+/** The output without the logs that it starts with. */
+export const withoutLogs = (text: string, logs: string[]): string => {
+  const start = /^\s*Exit code \d+\n/.exec(text)?.[0] ?? ''
+  let rest = text.slice(start.length)
+  for (const log of logs) {
+    if (log === '' || !rest.startsWith(log)) break
+    rest = rest.slice(log.length)
+  }
+  return start + rest
+}

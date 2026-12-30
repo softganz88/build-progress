@@ -3,6 +3,7 @@ import type { EngineInterface, Register } from 'claude-code'
 
 import type { Board, Mode } from '../types'
 import {
+  checkedBy,
   currentOf,
   EMPTY,
   isLogShown,
@@ -10,23 +11,22 @@ import {
   settle,
   stepsOf,
   tasksAfter,
+  withActs,
   withDoing,
   withEnded,
-  withFailure,
   withFile,
   withMended,
-  withMoves,
   withNotes,
   withOpen,
-  withPass,
   withRunning,
   withTasks,
   withWrites,
 } from './board'
 import type { Row, Shown } from './board'
-import { endOf, failedTests, filesWritten, formatsIn, isCheckCommand, movesIn, notesWritten, scriptWrites, verdictOf, verdictOfEnded, withNamed, writesFiles } from './checks'
+import { actsIn, endOf, failedTests, filesWritten, formatsIn, isCheckCommand, isNotes, logsShown, notesWritten, scriptWrites, verdictOfEnded, withNamed, withoutLogs } from './checks'
 import { bigNumber, cellTrack, icon, track } from './draw'
 import { parseProgress } from './parse'
+import { isOpenedBy } from './readers'
 import { sampleBoard } from './sample'
 
 const PANE = 'build-progress'
@@ -206,14 +206,22 @@ export const register: Register = on => {
       await change($, b => settle(withDoing(b, doing), startedAt, true))
     }
     // Where the command starts: it may move the shell itself.
-    const cwd = await $.session.cwd()
+    const [cwd, root] = [await $.session.cwd(), await $.session.root()]
+    const command = e.tool === 'Bash' && typeof args.command === 'string' ? args.command : ''
+    // A file that is not there yet is a new one for certain: deleting it puts the code back.
+    const targets = filesWritten(command, root, cwd).flatMap(file => /^new:(\/.*)/.exec(file)?.[1] ?? [])
+    const isThere = await Promise.all(targets.map(file => $.fs.exists(file).catch(() => true)))
+    const made = targets.filter((_, i) => !isThere[i])
+    const named = withNamed(command, stepsOf(await read($, board)).flatMap(step => step.checks))
+    // What an old log says is not the result of the check after it.
+    const logs = await Promise.all(
+      (isCheckCommand(named) ? logsShown(command, root, cwd) : []).map(async ({ path, shownOf }) => shownOf(await $.fs.read(path).catch(() => ''))),
+    )
     const ran = await next(e)
     if (ran.deny !== undefined) return ran
 
     const isError = ran.isError === true
-    const command = e.tool === 'Bash' && typeof args.command === 'string' ? args.command : ''
     const path = String(args.file_path ?? args.notebook_path ?? '')
-    const root = await $.session.root()
     const isFileTool = /^(Edit|Write|MultiEdit|NotebookEdit)$/.test(e.tool)
     const isFileEdit =
       isFileTool &&
@@ -223,36 +231,28 @@ export const register: Register = on => {
         : !/\.md$/i.test(path))
     // A command that ended with an error did run, and may have written files first.
     const hasRun = !isError || (!isFileTool && /^\s*Exit code \d/.test(ran.text ?? ''))
-    const isEdit = hasRun && (isFileEdit || writesFiles(command, root))
     const notes = (!hasRun ? [] : isFileTool ? [path] : notesWritten(command, root, cwd))
       .map(file => (file.startsWith(`${root}/`) ? file.slice(root.length + 1) : file))
       // Marking a step done changes the progress file itself.
       .filter(file => !FILES.includes(file))
+    // A test may open notes that its command does not name.
+    const isOpened = await isOpenedBy($, checkedBy(await read($, board)), notes.filter(isNotes), root).catch(() => false)
     const now = await $.clock.now()
 
     await change($, before => {
       let b = before
-      const checked = withNamed(command, stepsOf(b).flatMap(step => step.checks))
-      const isCheck = isCheckCommand(checked)
-      const verdict = isCheck ? verdictOf(checked, ran) : 'unknown'
-      const moves = isError && !isCheck ? null : movesIn(checked, root, cwd, verdict === 'failed')
-      if (moves) b = withMoves(b, moves.before, now)
-      if (isEdit) {
+      const run = withNamed(command, stepsOf(b).flatMap(step => step.checks))
+      if (hasRun && isFileEdit) {
         const isNew = (ran.result as { type?: string } | undefined)?.type === 'create'
-        b = withWrites(withOpen(b, now), isFileEdit ? [isNew ? `new:${path}` : path] : filesWritten(command, root, cwd))
+        b = withWrites(withOpen(b, now), [isNew ? `made:${path}` : path], now)
       }
-      b = withNotes(b, notes, now)
+      b = isOpened ? withOpen(b, now) : withNotes(b, notes, now)
       const formats = isError ? [] : formatsIn(command)
       if (formats.length > 0) b = withMended(b, formats)
-      // One command can write and then check: the check counts after the write.
-      if (isCheck) {
-        if (verdict === 'passed') b = withPass(b, checked, now + 1)
-        else if (verdict === 'failed') b = withFailure(b, checked, failedTests(ran.text ?? ''), now + 1)
-        else b = withOpen(b, now)
-        const id = (ran.result as { backgroundTaskId?: string } | undefined)?.backgroundTaskId
-        if (id !== undefined) b = withRunning(b, id, checked, now + 1)
-      }
-      if (moves) b = withMoves(b, moves.after, now + 1)
+      const output = withoutLogs(ran.text ?? '', logs)
+      if (command !== '') b = withActs(b, actsIn(command, { ...ran, text: output }, run, root, cwd, made), failedTests(output), now)
+      const id = isCheckCommand(run) ? (ran.result as { backgroundTaskId?: string } | undefined)?.backgroundTaskId : undefined
+      if (id !== undefined) b = withRunning(b, id, run, now + 1)
       const isMain = args.agentId === undefined
       const tasks = isMain && !isError ? tasksAfter(b.tasks, e.tool, args, ran.result) : null
       if (tasks) b = withTasks(b, tasks)
