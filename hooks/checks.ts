@@ -411,7 +411,7 @@ export const isSame = (path: string, file: string): boolean =>
 
 /** Whether what was written is this file, or was in this folder before; "*" is all files that git had. */
 export const isFile = (written: string, file: string): boolean =>
-  isSame(written.replace(/^(new|made):/, ''), file) ||
+  isSame(written.replace(/^(new|made|maybe):/, ''), file) ||
   (file === '*' ? !/^(stash$|(new|made):)/.test(written) : file.startsWith('/') && written.startsWith(`${file}/`))
 
 /** What each part of a command copies, puts back or deletes. */
@@ -628,11 +628,14 @@ export const notesWritten = (command: string, root = '', cwd = root): string[] =
 /** Whether a shell command writes to project files. */
 export const writesFiles = (command: string, root = ''): boolean => filesWritten(command, root).length > 0
 
-/** What a command does to the code, or shows about it: it writes files, copies or puts back one, or checks the code as it is then. */
-export type Act = { files: string[] } | Move | { checked: string; verdict: Verdict }
+/**
+ * What a command does to the code, or shows about it: it writes files, copies or puts back one, or checks the code as it is then.
+ * `undone` are checks on a change that is put back by now.
+ */
+export type Act = { files: string[] } | Move | { checked: string; verdict: Verdict } | { undone: string }
 
 /** Checks of a command with no change between them, and what had been changed then that is not yet put back. */
-type Group = { from: number; to: number; changed: Set<string>; isOnChange: boolean }
+type Group = { from: number; to: number; changed: Set<string>; isOnChange: boolean; goneAt?: number }
 
 /** The text of a command's parts. */
 const textOf = (parts: string[], from: number, to = parts.length - 1): string => parts.slice(from, to + 1).join('')
@@ -768,21 +771,43 @@ export const actsIn = (command: string, ran: Ran, run = command, root = '', cwd 
           for (let at = last + 1; at <= i; at++) acts[at] = (acts[at] ?? []).filter(other => 'to' in other && other.isKept)
         }
         for (const file of back) for (const each of [changed, ...(copied ? [copied.since] : []), ...groups.map(group => group.changed)]) each.delete(file)
+        for (const group of groups) if (group.isOnChange && group.changed.size === 0) group.goneAt ??= i
       }
     }
   }
+  // Where all that changed is known, so is whether that is what was put back; but not what git puts back in a copy of the project.
+  const folders = foldersOf(command, cwd, root)
+  const isKnown =
+    !stepsOf(command).some((part, i) => isGit(part, 'checkout|restore|reset') && isOutside(folders[i] ?? '', root)) &&
+    !parts.some(part => /^\s*(python3?|perl|patch|git\s+(apply|show|revert|checkout\s+-p))\b/.test(part)) &&
+    groups.every(group => [...group.changed].every(file => /^((new|made):)?\//.test(file)))
+  const isGone = (group: Group) => group.goneAt !== undefined
+  const [whole, codes] = [verdictOf(run, ran, false), printedExits(run, output)]
+  // The last run may have mended what an earlier one shows.
+  const hasFailure = whole !== 'unknown' && (whole === 'failed' || codes.some(code => code !== null && code !== 0) || output.split('\n').some(line => looksFailed(line, run)))
+  const shown = verdict === 'unknown' && isKnown && !groups.some(isGone) ? whole : verdict
   // Each says what it does of the code at its time; only a pass, or a single run, is certain to be that of all.
-  const isGone = (group: Group) => group.isOnChange && group.changed.size === 0
   const shownBy = groups.flatMap((group, i): { at: number; act: Act }[] => {
     const [before, next, checked] = [groups[i - 1], groups[i + 1], textOf(parts, group.from, group.to)]
-    if (groups.length === 1) {
-      // Where all that changed is known, so is whether that is what was put back.
-      const isKnown = !parts.some(part => /^\s*(python3?|perl|patch|git\s+(apply|show|revert|checkout\s+-p))\b/.test(part)) && [...group.changed].every(file => /^((new|made):)?\//.test(file))
-      return [{ at: last, act: { checked: run, verdict: verdict === 'unknown' && isKnown && !isGone(group) ? verdictOf(run, ran, false) : verdict } }]
+    const from = checksIn(textOf(parts, 0, group.from - 1)).length
+    const own = codes.slice(from, from + checksIn(checked).length)
+    const isSeenPassed = own.every(code => code === 0) || (!before && next !== undefined && isFirstPassed(run, group, next, ran))
+    // It failed on code that is gone by now, but that may come back from a copy.
+    if (isGone(group)) {
+      const failed = { at: group.to, act: { checked, verdict: 'failed' as const } }
+      const its = hasFailure && !isSeenPassed ? [failed, { at: group.goneAt ?? last, act: { undone: checked } }] : []
+      return groups.length === 1 ? [{ at: last, act: { checked: run, verdict } }, ...its] : its
     }
-    if (verdict === 'unknown') return next ? [] : [{ at: last, act: { checked: run, verdict } }]
-    if (verdict === 'passed') return [{ at: group.to, act: { checked, verdict } }]
-    if (isGone(group) || (!before && next && isFirstPassed(run, group, next, ran))) return []
+    if (groups.length === 1) return [{ at: last, act: { checked: run, verdict: shown } }]
+    const isTold = isKnown && own.every(code => code !== null)
+    if (shown === 'unknown' && isTold) return [{ at: group.to, act: { checked, verdict: own.some(code => code !== 0) ? 'failed' : 'passed' } }]
+    if (shown === 'unknown') return next ? [] : [{ at: last, act: { checked: run, verdict: shown } }]
+    if (shown === 'passed') {
+      // What a later run of the same check mended had failed on the code of then.
+      const isMended = next !== undefined && hasFailure && !isSeenPassed && checksIn(checked).every(check => checksIn(textOf(parts, next.from, last)).some(later => covers(later, check)))
+      return [{ at: group.to, act: { checked, verdict: isMended ? 'failed' : shown } }]
+    }
+    if (isSeenPassed && next) return []
     const isPassed = before !== undefined && !next && (isLastRunPassed(run, output) || lastVerdict(run, group, before, ran) === 'passed')
     return [{ at: group.to, act: { checked, verdict: isPassed ? 'passed' : 'failed' } }]
   })
@@ -790,7 +815,7 @@ export const actsIn = (command: string, ran: Ran, run = command, root = '', cwd 
   const isFailed = shownBy.some(({ at, act }) => at === last && 'verdict' in act && act.verdict === 'failed')
   // What follows a failed check with `&&` did not run.
   const isCutOff = isFailed && parts[last + 1] === '&&'
-  return acts.flatMap((changes, i) => [...(i > last && isCutOff ? [] : changes), ...shownBy.flatMap(({ at, act }) => (at === i ? [act] : []))])
+  return acts.flatMap((changes, i) => (i > last && isCutOff ? [] : [...changes, ...shownBy.flatMap(({ at, act }) => (at === i ? [act] : []))]))
 }
 
 /** `cat x.log`, `head -4 x.log`, `tail -n +3`: how many lines, and of which file. */

@@ -1667,6 +1667,14 @@ describe('notes that a test opens itself need its check again when they change',
     ['a script that the check names', { 'scripts/check-docs.sh': '#!/bin/sh\ngrep -q "## Use" README.md\n' }, 'sh scripts/check-docs.sh'],
     ['a script among those the check runs', { 'check.sh': 'for t in tests/*.sh; do sh "$t"; done', 'tests/docs.sh': 'grep -q Use README.md\n' }, './check.sh'],
     ['by a name of its own', { 'tests/docs.rs': 'const NOTES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/README.md");' }, 'cargo test'],
+    ['by a name that other code has', { 'test/a.test.js': "import { GUIDE } from '../src/paths.js'\nreadFileSync(GUIDE)", 'src/paths.js': "export const GUIDE = 'docs/use.md'" }, 'npm test', 'docs/use.md'],
+    ['by a name that code behind other code has', { 'test/a.test.ts': "import { list } from '../src/list'", 'src/list/index.ts': "export * from '@/lib/paths'", 'src/lib/paths.ts': "export const PATHS = {\n  notes: 'README.md',\n}" }],
+    ['by a name that a Python module has', { 'tests/test_a.py': 'from app.paths import GUIDE\n', 'src/app/paths.py': 'GUIDE = DOCS / "use.md"\n' }, 'pytest', 'docs/use.md'],
+    ['by a name that a module beside a Python test has', { 'app/test_a.py': 'from . import (\n    names,\n    paths,\n)\n', 'app/paths.py': 'GUIDE = "README.md"\n' }, 'pytest'],
+    ['by a name that a helper of the tests has', { 'tests/a.test.ts': "import { FILES } from './names'", 'tests/names.ts': "export const FILES = { notes: 'README.md' }" }],
+    ['by a list of names in Rust', { 'src/docs.rs': 'pub const DOCS: &[&str] = &["LICENSE", "README.md"];' }, 'cargo test'],
+    ['by a name that Go code beside it has', { 'cmd/a_test.go': 'func TestA(t *testing.T) { check(t, notes) }', 'cmd/notes.go': 'const notes = "README.md"' }, 'go test ./...'],
+    ['by a name that code of the script has', { 'tools/check.mjs': "import { NOTES } from './names.mjs'", 'tools/names.mjs': "export const NOTES = ['README.md', 'docs/use.md']" }, 'node tools/check.mjs'],
     ['a script behind npm test', { 'package.json': '{"scripts":{"test":"node tools/docs.mjs"}}', 'tools/docs.mjs': READS }],
   ]
   for (const [name, files, check, note] of OPENS)
@@ -1685,6 +1693,10 @@ describe('notes that a test opens itself need its check again when they change',
     ['only a comment names it', { 'test/a.test.js': "// See README.md, or open('README.md')\ntest('x')" }],
     ['the check runs no tests', { 'test/readme.test.js': READS }, 'npm run lint'],
     ['only other code names it', { 'src/release.js': READS }],
+    ['code that a test imports only says it', { 'test/a.test.js': "import { help } from '../src/help.js'", 'src/help.js': "export const help = 'See README.md for more.'" }],
+    ['code that a test imports writes it', { 'test/a.test.js': "import '../src/release.js'", 'src/release.js': "writeFileSync('README.md', text)" }],
+    ['only code with the name of a package that a test imports names it', { 'test/a.test.js': "import { x } from 'release'", 'src/release.js': READS }],
+    ['only code that no test imports names it', { 'test/a.test.js': "import '../src/a.js'", 'src/a.js': 'export {}', 'src/b/a.js': READS }],
     ['it is in a package', { 'node_modules/x/test/readme.test.js': READS }],
   ]
   for (const [name, files, check, note] of NOT)
@@ -1817,6 +1829,87 @@ describe('a command counts in its own order', () => {
     test(`a failure stays when ${name}`, async ($, on) => {
       expect(await after($, on, commands)).toBe('failed')
     })
+  /** What was failing on code that may be back has to pass again; another check is not enough. */
+  const MAY_BE_BACK: [string, string, [string, string][], [string, string]?][] = [
+    ['one of two files is put back to a commit that failed', 'unchecked', [
+      ["sed -i 's/1/2/' src/a.ts; npm test | tail -1; git commit -qam x", '1 failed'],
+      ["sed -i 's/2/3/' src/a.ts; sed -i 's/2/3/' src/b.ts; npm test | tail -1", '3 passed'],
+      ['git checkout -- src/a.ts', ''],
+      ['npm run lint', '0 errors'],
+    ]],
+    ['a copy of failing code comes back after all files were put back', 'unchecked', [
+      ["sed -i 's/1/2/' src/a.ts; cp src/a.ts /tmp/s/a.bak; npm test | tail -1; git checkout -- .; npm test | tail -1", '1 failed\n3 passed'],
+      ['cp /tmp/s/a.bak src/a.ts', ''],
+      ['npm run lint', '0 errors'],
+    ]],
+    ['the file that git put back may not have changed at all', 'unchecked', [
+      ['cp src/b.ts /tmp/s/b.bak', ''],
+      ['git checkout -- src/b.ts', ''],
+      ['npm test | tail -1', '1 failed'],
+      ['cp /tmp/s/b.bak src/b.ts', ''],
+      ['npm run lint', '0 errors'],
+    ]],
+    ['the command puts back another file only', 'failed', [
+      ["sed -i 's/1/2/' src/a.ts; npm test | tail -1; sed -i 's/1/2/' src/b.ts; npm run lint | tail -1; git checkout -- src/c.ts", '1 failed\n2 errors'],
+      ['npm test', '3 passed'],
+    ], ['npm run lint', '0 errors']],
+    ['all files are put back, and then a copy with as many other changes since', 'unchecked', [
+      ["sed -i 's/1/2/' src/a.ts; npm test | tail -1", '1 failed'],
+      ['cp src/a.ts /tmp/s/a.bak', ''],
+      ['git checkout -- src/c.ts', ''],
+      ["sed -i 's/1/2/' src/c.ts", ''],
+      ['git checkout -- .; npm test | tail -1', '3 passed'],
+      ['cp /tmp/s/a.bak src/a.ts', ''],
+      ['npm run lint', '0 errors'],
+    ]],
+    ['all files are put back though no change was known, and then a copy', 'unchecked', [
+      ['npm test', '1 failed'],
+      ['cp src/b.ts /tmp/s/b.bak', ''],
+      ['git checkout -- .', ''],
+      ['npm test | tail -1', '3 passed'],
+      ['cp /tmp/s/b.bak src/b.ts', ''],
+      ['npm run lint', '0 errors'],
+    ]],
+    ['the file changed only after git put it back and the check failed', 'unchecked', [
+      ['cp src/b.ts /tmp/s/b.bak', ''],
+      ['git checkout -- src/b.ts', ''],
+      ['npm test | tail -1', '1 failed'],
+      ["sed -i 's/1/2/' src/b.ts; npm test | tail -1", '3 passed'],
+      ['cp /tmp/s/b.bak src/b.ts', ''],
+      ['npm run lint', '0 errors'],
+    ]],
+    ['a later run of the same command passed on other code', 'failed', [
+      ["sed -i 's/1/2/' src/c.ts; git commit -qam x; npm test | tail -1; sed -i 's/2/3/' src/c.ts; npm test | tail -1", '1 failed\n3 passed'],
+      ['git checkout -- src/c.ts', ''],
+      ['npm run lint', '0 errors'],
+    ]],
+    ['the command prints its own exit code, and that of a check on a change that is gone', 'failed', [
+      ["sed -i 's/1/2/' src/b.ts; npm test > o.txt; echo \"test=$?\"; git checkout -- src/b.ts; npm run lint > o.txt; echo \"lint=$?\"; git checkout -- src/a.ts", 'test=1\nlint=1'],
+      ['npm test', '3 passed'],
+    ], ['npm run lint', '0 errors']],
+    ['another check failed on the change that the command puts back', 'failed', [
+      ['npm run lint | tail -1', '2 errors'],
+      ["sed -i 's/1/2/' src/c.ts; npm run lint | tail -1", '0 errors'],
+      ["sed -i 's/2/3/' src/c.ts; npm test | tail -1; npm run lint | tail -1; git checkout -- src/c.ts", '1 failed\n0 errors'],
+    ], ['npm run lint', '0 errors']],
+  ]
+  const OUTSIDE: [string, string][] = [
+    ['with one check', "cd /tmp/s/copy && sed -i 's/1/2/' src/a.ts && npm test 2>&1 | tail -1; git checkout -q -- ."],
+    ['with another check before it', "cd /tmp/s/copy && cp /p/src/a.ts src/a.ts; npm run lint | tail -1; sed -i 's/1/2/' src/a.ts && npm test 2>&1 | tail -1; git checkout -q -- . && git status --short"],
+  ]
+  for (const [name, command] of OUTSIDE)
+    test(`a change that is tried in a copy of the project and put back there fails nothing: ${name}`, async ($, on) => {
+      expect(await after($, on, [['npm test', '3 passed'], [command, name === 'with one check' ? '1 failed' : '0 errors\n1 failed']])).not.toBe('failed')
+    })
+  const OWN: [string, string] = ['npm test', '3 passed']
+  for (const [name, shown, commands, its = OWN] of MAY_BE_BACK) {
+    test(`a failure is not forgotten when ${name}`, async ($, on) => {
+      expect(await after($, on, commands)).toBe(shown)
+    })
+    test(`and it is settled by its own check: ${name}`, async ($, on) => {
+      expect(await after($, on, [...commands, its])).toBe('done')
+    })
+  }
   test('a commit has what was written before it', async ($, on) => {
     const commands: [string, string][] = [
       ["npm test; sed -i 's/1/2/' src/a.ts; git commit -qam x; npm test | tail -1", '3 passed\n1 failed'],

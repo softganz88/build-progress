@@ -46,6 +46,7 @@ const isChecked = (board: Board, step: Step, mark: Mark): boolean => {
   if (step.isUnproven) return false
   const began = beganAt(board, step)
   if (board.failedAt > 0 && board.failedAt >= began) return false
+  if (step.checks.length === 0 && board.doubt?.some(({ at }) => at >= began)) return false
   const since = Math.max(mark.openAt ?? 0, board.looseAt >= began ? board.looseAt : 0)
   if (step.checks.length > 0) {
     return step.checks.every(check => board.passes.some(p => p.at > since && same(p.command, checksIn(withNamed(check, [check])).join('; '))))
@@ -138,7 +139,14 @@ export const withDoing = (board: Board, doing: string): Board => {
 /** The failures that these checks cover are mended. */
 export const withMended = (board: Board, checks: string[]): Board => {
   const failing = board.failing.filter(failed => !checks.some(check => covers(check, failed)))
-  return { ...board, failing, ...(failing.length === 0 && { failedAt: 0, failures: 0, failedTests: 0 }) }
+  const doubt = board.doubt?.filter(({ command }) => !checks.some(check => covers(check, command)))
+  return { ...board, failing, doubt, ...(failing.length === 0 && { failedAt: 0, failures: 0, failedTests: 0 }) }
+}
+
+/** These checks may fail again: only they can tell. */
+const withDoubt = (board: Board, checks: string[], now: number): Board => {
+  const doubtful = checks.filter(check => !board.failing.includes(check)).map(command => ({ command, at: now }))
+  return doubtful.length === 0 ? board : { ...board, doubt: [...(board.doubt ?? []).filter(({ command }) => !checks.includes(command)), ...doubtful].slice(-20) }
 }
 
 export const withPass = (board: Board, command: string, now: number): Board => {
@@ -185,14 +193,14 @@ export const withWrites = (board: Board, files: string[], now: number): Board =>
   })
 
 /**
- * What still fails when the changes made since `then` are undone and `rest` are left: not a check that had
+ * Which of these checks still fail when the changes made since `then` are undone and `rest` are left: not one that had
  * passed with just those. Undefined where that is not plain to see.
  */
-const failingWith = (board: Board, rest: Save, then: number): string[] | undefined => {
+const failingWith = (board: Board, checks: string[], rest: Save, then: number): string[] | undefined => {
   const last = Math.max(...(rest.times ?? [Infinity]))
   // A file whose path is not known may be the one that was put back.
-  if (last >= then || !rest.edits.every(edit => /^((new|made):)?\//.test(edit))) return undefined
-  return board.failing.filter(failing => {
+  if (last >= then || !rest.edits.every(edit => /^((new|made|maybe):)?\//.test(edit))) return undefined
+  return checks.filter(failing => {
     const passedAt = board.passes.findLast(p => p.at < then && !p.isPast && p.command.split('; ').some(check => covers(check, failing)))?.at ?? 0
     const isLater = (failed: { command: string; at: number }) =>
       failed.at > passedAt && failed.at < then && (covers(failing, failed.command) || covers(failed.command, failing))
@@ -207,19 +215,19 @@ const failingWith = (board: Board, rest: Save, then: number): string[] | undefin
 export const withMoves = (board: Board, moves: Move[], now: number): Board =>
   moves.reduce((b, { from, to, isKept, isDeleted, gone }) => {
     const save = b.saves?.[isDeleted ? 'HEAD' : from]
-    const countOf = (edits: string[]) => edits.filter(edit => isFile(edit, to)).length
+    const changesOf = ({ edits, times }: Save) => edits.flatMap((edit, i) => (isFile(edit, to) ? (times?.[i] ?? 0) : []))
     const isOf = save && (isDeleted ? save.edits.find(edit => isFile(edit, to)) === `made:${to}` : save.from === '*' || isSame(save.from, to))
-    const count = save && isOf ? countOf(save.edits) : 0
-    if (save && count > 0) {
+    const changes = save && isOf ? changesOf(save) : []
+    if (save && changes.length > 0) {
       // A copy with the same changes to this file since is of the same file.
       const undone = withSaves(withWrites(b, [to], now), each => {
         const before = withEdits(each, (_, i) => i < each.edits.length - 1)
-        return countOf(before.edits) === count ? withEdits(before, edit => !isFile(edit, to)) : each
+        return String(changesOf(before)) === String(changes) ? withEdits(before, edit => !isFile(edit, to)) : each
       })
       const rest = undone.saves?.[isDeleted ? 'HEAD' : from]
       const then = save.times?.[save.edits.findIndex(edit => isFile(edit, to))] ?? now
       const isUndone = rest?.edits.length === 0
-      const still = isUndone || !rest ? undefined : failingWith(b, rest, then)
+      const still = isUndone || !rest ? undefined : failingWith(b, b.failing, rest, then)
       const failing = isUndone ? save.failing : (still ?? b.failing)
       const failedAt = isUndone ? save.failedAt : failing.length === 0 ? 0 : b.failedAt
       const back = {
@@ -231,13 +239,19 @@ export const withMoves = (board: Board, moves: Move[], now: number): Board =>
         ...((isUndone || still) && { failed: b.failed?.filter(failed => failed.at < then) }),
         ...(failedAt === 0 && { failures: 0, failedTests: 0 }),
       }
+      // A file put back at first may not have changed: what failed before it surely did, failed on this code.
+      const sureAt = save.times?.[save.edits.findIndex(edit => !edit.startsWith('maybe:'))] ?? now
+      const failed = sureAt > then ? (b.failed ?? []).filter(({ at }) => at >= then).map(({ command }) => command) : []
+      const doubtful = isUndone && rest ? failingWith(b, failed, rest, sureAt) : rest && failingWith(b, save.failing, rest, then)
+      const known = withDoubt(back, doubtful ?? save.failing, now)
       // Without a new file, such as a test made for one try, the code is no other than it was checked with.
-      return isDeleted ? back : withOpen(back, now)
+      return isDeleted ? known : withOpen(known, now)
     }
     if (!isKept) {
-      const written = withWrites(isNotes(to) || /(^|\/)docs\/.*\.(png|jpe?g|gif|webp)$/.test(to) ? b : withOpen(b, now), [to], now)
+      const written = withWrites(isNotes(to) || /(^|\/)docs\/.*\.(png|jpe?g|gif|webp)$/.test(to) ? b : withOpen(b, now), [save && isOf ? `maybe:${to}` : to], now)
       // Put back though no change is known, the file is as in this copy now, but it may differ from the others.
-      return save && isOf ? { ...written, saves: { ...written.saves, [from]: save } } : written
+      const isAny = save?.edits.some(edit => /^(maybe:)?\*?$/.test(edit))
+      return save && isOf ? withDoubt({ ...written, saves: { ...written.saves, [from]: save } }, isAny ? save.failing : [], now) : written
     }
     const { [to]: _, ...saves } = b.saves ?? {}
     const kept = { ...b, saves: { ...saves, [to]: { from, failing: b.failing, failedAt: b.failedAt, edits: [], times: [] } } }
@@ -245,17 +259,37 @@ export const withMoves = (board: Board, moves: Move[], now: number): Board =>
   }, board)
 
 /** What a command did and showed, in its order. */
-export const withActs = (board: Board, acts: Act[], failedTests: number, now: number): Board =>
-  acts.reduce((b, act, i) => {
+export const withActs = (board: Board, acts: Act[], failedTests: number, now: number): Board => {
+  // The board as it was before each failure here, and when that was: a failure is taken back once its change is undone.
+  const priors = new Map<string, { board: Board; at: number }>()
+  // What had failed on the code that was put back last.
+  let restored: string[] = []
+  return acts.reduce((b, act, i) => {
     const at = now + (i + 1) / 1000
     if ('files' in act) return withWrites(withOpen(b, at), act.files, at)
-    if ('to' in act) return withMoves(b, [act], at)
+    if ('to' in act) {
+      const moved = withMoves(b, [act], at)
+      const save = moved.saves?.[act.isDeleted ? 'HEAD' : act.from]
+      if (!act.isKept) restored = save?.edits.length === 0 ? save.failing : []
+      return moved
+    }
+    if ('undone' in act) {
+      const prior = priors.get(act.undone)
+      const isStill = (check: string) =>
+        !checksIn(act.undone).includes(check) || restored.includes(check) || prior?.board.failing.includes(check) || b.failed?.some(failed => failed.command === check && failed.at > (prior?.at ?? 0))
+      const failing = b.failing.filter(isStill)
+      if (!prior || failing.length === b.failing.length) return b
+      const { failedAt, failures } = prior.board
+      return { ...b, failing, ...(failing.length === 0 ? { failedAt: 0, failures: 0, failedTests: 0 } : failing.every(check => prior.board.failing.includes(check)) && { failedAt, failures }) }
+    }
+    if (act.verdict === 'failed') priors.set(act.checked, { board: b, at })
     return (
       act.verdict === 'passed' ? withPass(b, act.checked, at)
       : act.verdict === 'failed' ? withFailure(b, act.checked, failedTests, at)
       : withOpen(b, at)
     )
   }, board)
+}
 
 export const withRunning = (board: Board, id: string, command: string, at: number): Board => ({
   ...board,
