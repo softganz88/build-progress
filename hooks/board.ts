@@ -257,8 +257,9 @@ export const withMoves = (board: Board, moves: Move[], now: number): Board =>
       // Code may be committed or copied without a check.
       const unseen = isUndone ? notPassedOn(b, save.changedAt, failedSince, then) : []
       const known = withDoubt(back, [...new Set([...(doubtful ?? save.failing), ...unseen])], now)
-      // Without a new file, such as a test made for one try, the code is no other than it was checked with.
-      return isDeleted ? known : withOpen(known, now)
+      // Without a new file, such as a test made for one try, the code may be no other than a check passed on before.
+      const isSeen = back.changedAt === undefined || back.passes.some(p => !p.isPast && p.at > (back.changedAt ?? 0))
+      return isDeleted && isSeen ? known : withOpen(known, now)
     }
     if (!isKept) {
       const written = withWrites(isNotes(to) || /(^|\/)docs\/.*\.(png|jpe?g|gif|webp)$/.test(to) ? b : withOpen(b, now), [save && isOf ? `maybe:${to}` : to], now)

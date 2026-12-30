@@ -1761,6 +1761,28 @@ describe('a command counts in its own order', () => {
     const commands: [string, string][] = [["sed -i 's/1/2/' src/a.ts; npm test", '3 passed'], ["echo 1 > src/p.test.ts; npx vitest run src/p.test.ts", '1 passed'], ['rm src/p.test.ts', '']]
     expect(await after($, on, commands)).toBe('done')
   })
+  const A = "sed -i 's/1/2/' src/a.ts"
+  const DELETED: [string, [string, string][]][] = [
+    ['after an edit', [[A, ''], ['echo 1 > src/p.ts', ''], ['npm test', '3 passed'], ['rm src/p.ts', '']]],
+    ['in the command that checks', [[A, ''], ['echo 1 > src/p.ts', ''], ['npm test; rm src/p.ts', '3 passed']]],
+    ['before an edit', [['echo 1 > src/p.ts', ''], [A, ''], ['npm test', '3 passed'], ['rm src/p.ts', '']]],
+  ]
+  for (const [when, commands] of DELETED) {
+    test(`other changes need a check without a new file that is deleted: made ${when}`, async ($, on) => {
+      expect(await after($, on, commands)).toBe('unchecked')
+    })
+    test(`and one that passes then is enough: made ${when}`, async ($, on) => {
+      expect(await after($, on, [...commands, ['npm test', '3 passed']])).toBe('done')
+    })
+  }
+  const NO_OTHER: [string, [string, string][]][] = [
+    ['nothing else changed', []],
+    ['a check had passed before it was made', [[A, ''], ['npm test', '3 passed']]],
+  ]
+  for (const [why, commands] of NO_OTHER)
+    test(`a new file that is deleted needs no other check when ${why}`, async ($, on) => {
+      expect(await after($, on, [...commands, ['echo 1 > src/p.ts', ''], ['npm run lint', '0 errors'], ['rm src/p.ts', '']])).toBe('done')
+    })
   const PIPED: [string, string, string][] = [
     ['done', 'before', "./a_10_b.sh | grep -v x | grep ok; sed -i 's/1/2/' src/a.ts; ./a_10_b.sh | grep -v x | grep ok"],
     ['unchecked', 'after', "./a_10_b.sh | grep -v x | grep ok; sed -i 's/1/2/' src/a.ts"],
