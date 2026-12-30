@@ -73,6 +73,10 @@ const compiles = (p: Check, f: Check): boolean => {
   )
 }
 
+/** `cache::tests::a_name` is a part of `cache`, `test_a.Window` of `test_a`, and `tests/a.py` of `tests`. */
+const isPartOf = (target: string, all: string): boolean =>
+  target === all || (target.startsWith(all) && (/(::|\/)$/.test(all) || /^(::|[./])/.test(target.slice(all.length))))
+
 /** Whether `passed` shows that `failed` is mended: the same check, or one of its kind that covers it. */
 export const covers = (passed: string, failed: string): boolean => {
   const [p, f] = [checkOf(passed), checkOf(failed)]
@@ -80,23 +84,32 @@ export const covers = (passed: string, failed: string): boolean => {
   const [kind, targets, wanted] = [kindOf(p.runner), targetsOf(p), targetsOf(f)]
   return (
     (kind === 'all' || kind === kindOf(f.runner) || compiles(p, f)) &&
-    (targets.length === 0 || (wanted.length > 0 && wanted.every(target => targets.includes(target))))
+    (targets.length === 0 || (wanted.length > 0 && wanted.every(target => targets.some(all => isPartOf(target, all)))))
   )
 }
 
 /** Fewer passed than there are, or a count in capitals: "13/20 passed", "11 of 13 parts passed", "40 PASS, 1 FAIL". */
-const FAILED_PART = /\b(\d+) ?(?:\/|of) ?(?!\1\b)\d+ (?:(?:\w+ )?passed|PASS)\b|\b\d+ PASS\W+[1-9]\d* FAIL\b|^[1-9]\d* FAILED$/m
+const FAILED_PART = /\b(\d+) ?(?:\/|of) ?(?!\1\b)\d+ (?:(?:\w+ )?passed|PASS)\b|\b\d+ PASS\W+[1-9]\d* FAIL\b|\bPASS[ =]\d+\W+FAIL[ =][1-9]|^[1-9]\d* FAILED$/m
 
 /** A count after its word: "failures=2", "passed 460 failed 3". */
 const FAILED_LABEL = /\b(?:failed|failures?)[=:][ \t]*([1-9]\d*)|\bpass(?:ed)?[ \t]+\d+\W+fail(?:ed|ures)?[ \t]+([1-9]\d*)/
 
+/** "exit=1", "exit code 1", "exited 1", and "gui exit 1" on a line of its own. */
+const FAILED_EXIT = /^(?!then|else|do)[\w-]+ exit [1-9]\d*$|\bexit(ed)?( code| status)?[:=][:= ]*[1-9]\d*\b(?!;[ \t]*\})|\b(exited|exit(ed)? (code|status)) +[1-9]\d*\b/m
+
+/** A plain "exit 1" is as often a line of a script, or a test's name: it counts when the command prints one itself. */
+const isExitPrinted = (command: string): boolean => /\bexit +(\$|\{|%)/.test(command)
+const PLAIN_EXIT = /(?<!(\|\||&&|[;{(]|\b(then|else|do))[ \t]*)\bexit +[1-9]\d*\b(?!;)/
+
 /**
  * Failures a zero exit can hide (`pnpm test | tail`, `cargo test || true`).
  */
-export const looksFailed = (output: string): boolean =>
+export const looksFailed = (output: string, command = ''): boolean =>
   FAILED_LABEL.test(output) ||
   FAILED_PART.test(output) ||
-  /(?<!=|\bpass(ed)?[ \t]+)\b[1-9]\d*[ \t]+((tests?|checks?)[ \t]+)?(failed|failing|failures?|errors?)\b(?![ \t]*\[\])|^\s*(FAIL|FAILED)\b|^error(\[\w+\])?:|test result: FAILED|error TS\d+|ELIFECYCLE|npm ERR!|^not ok\b|^\w+: FAIL\b|^[A-Z]+ FAIL(?! 0\b)( [\w-]+)?( \(.*\))?$|^\W*fail [1-9]\d*\s*$|^\s*[1-9]\d* fail$|^\(fail\)|\bexit(ed)?( code| status)?[:= ]+[1-9]\d*\b(?!;[ \t]*\})/m.test(output)
+  FAILED_EXIT.test(output) ||
+  (isExitPrinted(command) && PLAIN_EXIT.test(output)) ||
+  /(?<!=|\bpass(ed)?[ \t]+)\b[1-9]\d*[ \t]+((tests?|checks?)[ \t]+)?(failed|failing|failures?|errors?)\b(?![ \t]*\[\])|^\s*(FAIL|FAILED)\b|^error(\[\w+\])?:|test result: FAILED|error TS\d+|ELIFECYCLE|npm ERR!|^not ok\b|^\w+: FAIL\b|^[A-Z]+ FAIL(?! 0\b)( [\w-]+)?( \(.*\))?$|^\W*fail [1-9]\d*\s*$|^\s*[1-9]\d* fail$|^\(fail\)/m.test(output)
 
 /** Output without its colour codes, which would stick to the numbers. */
 const plain = (text = ''): string => text.replace(/\x1b\[[\d;]*m/g, '')
@@ -120,19 +133,74 @@ const partsOf = (command: string): string[] => bare(command).split(/(&&|\|\||[;\
 /** The exit codes a command prints for its checks itself (`npm test > log; echo "test=$?"`); null for one it does not. */
 const printedExits = (command: string, output: string): (number | null)[] => {
   const parts = partsOf(command)
+  const echoes = parts.map(part => /([\w-]+)([=: ]+)\$\?/.exec(part))
   return parts.flatMap((part, i) => {
     if (i % 2 === 1 || checkOf(part) === null) return []
     // After a pipe, `$?` is not the check's.
-    const echo = /^[;\n]$/.test(parts[i + 1] ?? '') ? /([\w-]+)([=: ]+)\$\?/.exec(parts[i + 2] ?? '') : null
-    const said = echo && new RegExp(`(?<![\\w-])${echo[1]}${echo[2]}(\\d+)\\b`).exec(output)
-    return said ? Number(said[1]) : null
+    const echo = /^[;\n]$/.test(parts[i + 1] ?? '') ? echoes[i + 2] : null
+    if (!echo) return null
+    const said = [...output.matchAll(new RegExp(`(?<![\\w-])${echo[1]}${echo[2]}(\\d+)\\b`, 'g'))].map(([, code]) => Number(code))
+    // One label for several commands: the codes come in their order.
+    const alike = echoes.flatMap((other, at) => (other?.[0] === echo[0] ? at : []))
+    return (said.length === alike.length ? said[alike.indexOf(i + 2)] : (said.find(code => code !== 0) ?? said[0])) ?? null
   })
 }
 
+/** Whether the command ends by running its only check again, or more of it, and shows that this last run passed. */
+const isLastRunPassed = (command: string, output: string): boolean => {
+  const checks = checksIn(command)
+  const last = checks.at(-1)
+  const isAgain = (check: string) => checkOf(check)?.runner === checkOf(last ?? '')?.runner && covers(last ?? '', check)
+  if (checks.length < 2 || !checks.every(isAgain) || isInBackground(command)) return false
+  const exits = printedExits(command, output)
+  // None of these failed: then the failure in the text is that of something else.
+  if (exits.every(code => code === 0)) return false
+  const code = exits.at(-1)
+  if (typeof code === 'number') return code === 0
+  // A title printed between the last two says where the last one's output begins.
+  const parts = partsOf(command)
+  const [before = 0, at = 0] = parts.flatMap((part, i) => (i % 2 === 0 && checkOf(part) ? i : [])).slice(-2)
+  const titles = parts.slice(before, at).flatMap(part => /^\s*echo\s+["']?([^"'$`\\]{3,})/.exec(part)?.[1]?.trim() ?? [])
+  const from = Math.max(-1, ...titles.map(title => output.lastIndexOf(title)))
+  const results = output
+    .slice(Math.max(0, from))
+    .split('\n')
+    .flatMap(line => (looksFailed(line, command) ? 'failed' : looksPassed(line) ? 'passed' : []))
+  return results.length >= (from < 0 ? checks.length : 1) && results.at(-1) === 'passed'
+}
+
+/** The words of a command, without its options. */
+const wordsOf = (part: string): string[] => unquoted(part).trim().split(/\s+/).filter(word => !word.startsWith('-'))
+
+/** Whether the command changes files, checks them, and puts them back: a failure is then about files that are gone. */
+const isPutBack = (command: string): boolean => {
+  const parts = partsOf(command).map(part => part.replace(/^[\s({]*((do|then|else)\s+)?/, ''))
+  const isCheck = (part: string) => checkOf(part) !== null
+  const before = parts.slice(0, parts.findIndex(isCheck))
+  const after = parts.slice(parts.findLastIndex(isCheck) + 1)
+  const git = (part: string, verbs: string) => new RegExp(`^git\\s+(-C\\s+\\S+\\s+)?(${verbs})\\b`).test(part)
+  if (before.some(part => git(part, 'stash(?!\\s+(pop|apply|list|show|drop))')) && after.some(part => git(part, 'stash\\s+(pop|apply)')))
+    return true
+  const isChanged = before.some(part => git(part, 'checkout|restore|revert|apply|show') || /^(cp|mv|patch|python3?|(sed|perl)\s+-\S*i)\b/.test(part))
+  const copies = before.filter(part => /^(cp|mv)\s/.test(part)).map(part => (wordsOf(part).at(-1) ?? '').replace(/\/$/, ''))
+  return (
+    isChanged &&
+    after.some(
+      part =>
+        git(part, 'checkout|restore|apply\\s+(-R|--reverse)') ||
+        (/^(cp|mv)\s/.test(part) &&
+          wordsOf(part)
+            .slice(1, -1)
+            .some(from => /\b(bak|orig|good|keep|saved?|backup)\b/i.test(from) || copies.some(to => from === to || from.startsWith(`${to}/`)))),
+    )
+  )
+}
+
+const isInBackground = (command: string): boolean => /(?<![&>])&(?![&>\d])/.test(bare(command))
+
 /** Whether something after the check hides its exit code (`| tail`, `; echo`, `|| true`, `&`). */
 const isExitHidden = (command: string): boolean => {
-  const shell = bare(command)
-  if (/(?<![&>])&(?![&>\d])/.test(shell)) return true
+  if (isInBackground(command)) return true
   const parts = partsOf(command)
   const first = parts.findIndex((part, i) => i % 2 === 0 && checkOf(part) !== null)
   return parts.some((by, i) => {
@@ -179,11 +247,15 @@ export const verdictOf = (command: string, ran: { text?: string; isError?: true;
   const isHidden = isExitHidden(command)
   if (ran.isError && !(isHidden && endsHarmlessly(command))) return 'failed'
   const exits = printedExits(command, output)
-  if (looksFailed(output) || exits.some(code => code !== null && code !== 0)) return 'failed'
+  const isFailed = looksFailed(output, command) || exits.some(code => code !== null && code !== 0)
+  if (isFailed && isPutBack(command)) return 'unknown'
+  const isMended = isFailed && isLastRunPassed(command, output)
+  if (isFailed && !isMended) return 'failed'
   // That a dry run ended is not enough: it has to say that it passed.
   if (checksIn(command).some(run => /\bdry[-_]?run[\w-]*\.\w+/.test(run)) && !looksPassed(output)) return 'unknown'
   const isPassed =
     !isHidden ||
+    isMended ||
     looksPassed(output) ||
     isSilentPass(command, output) ||
     isFinished(command, output) ||

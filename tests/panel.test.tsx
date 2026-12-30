@@ -617,6 +617,92 @@ describe('test scripts in a tests folder are checks', () => {
   })
 })
 
+describe('a failure that is not about the code as it is now', () => {
+  const says = (command: string, text: string, isError?: true) => verdictOf(command, { text, isError })
+  const F = 'FAILED test_a.py::test_last - assert 3 == 4\n1 failed, 1 passed in 0.13s'
+  const P = '2 passed in 0.09s'
+  test('on files that the same command puts back shows nothing', () => {
+    for (const command of [
+      'git stash -q; pytest -q | tail -2; git stash pop -q',
+      "cp src/a.py /tmp/a.bak; sed -i 's/1/2/' src/a.py; pytest -q | tail -2; cp /tmp/a.bak src/a.py",
+      "S=/tmp/s\ncp src/a.py src/b.py $S/\nsed -i 's/1/2/' src/a.py\npytest -q | tail -2\ncp $S/a.py $S/b.py src/",
+      "sed -i 's/1/2/' src/a.py && pytest -q | tail -2; git checkout -q -- src/a.py",
+      "python3 - <<'E'\nopen('src/a.py', 'w').write('')\nE\npytest -q | tail -2; git restore src/a.py",
+    ])
+      expect([command, says(command, F)]).toEqual([command, 'unknown'])
+    const two = 'cp a.py a.bak; sed -i s/1/2/ a.py; pytest -q | tail -1; sed -i s/3/4/ a.py; pytest -q | tail -1; cp a.bak a.py'
+    expect(says(two, `${F}\n${P}`)).toBe('unknown')
+  })
+  test('but any other failure stays one', () => {
+    for (const command of [
+      'pytest -q | tail -2; git stash -q; git stash pop -q',
+      'pytest -q | tail -2; git checkout -q main',
+      'cp a.txt b.txt; pytest -q | tail -2; cp out.log /tmp/out.log',
+      "sed -i 's/1/2/' src/a.py; pytest -q | tail -2",
+      'git stash -q; git stash pop -q; pytest -q | tail -2',
+    ])
+      expect([command, says(command, F)]).toEqual([command, 'failed'])
+    expect(says('git stash -q; git stash pop -q && pytest -q', `Exit code 1\n${F}`, true)).toBe('failed')
+  })
+  test('the last run of a check in one command is the one that counts', () => {
+    const twice = 'pytest -q test_a.py | tail -2; git checkout -q -- a.py; pytest -q | tail -1'
+    expect(says(twice, `${F}\n${P}`)).toBe('passed')
+    expect(says(twice, `${P}\n${F}`)).toBe('failed')
+    expect(says(twice, F)).toBe('failed')
+    const exits = './tools/smoke.sh > a.txt; echo "exit $?"; cp good.sh tools/smoke.sh; ./tools/smoke.sh > b.txt; echo "exit $?"'
+    expect([says(exits, 'exit 1\nexit 0'), says(exits, 'exit 0\nexit 1'), says(exits, 'exit 1')]).toEqual(['passed', 'failed', 'failed'])
+    const marked = 'npm test | tail -2; echo "== after"; npm test | grep Tests'
+    expect(says(marked, 'Tests  1 failed | 2 passed (3)\nTests  4 passed (4)\n== after')).toBe('failed')
+    expect(says(marked, 'Tests  1 failed | 2 passed (3)\n== after\nTests  3 passed (3)')).toBe('passed')
+  })
+  test('a check of something else does not mend it', () => {
+    const other = 'bash perf/015.sh; echo "exit $?"; cargo fmt --check; echo fmt $?; cargo clippy; echo clippy $?'
+    expect(says(other, 'test result: FAILED. 0 passed; 1 failed;\nexit 101\nfmt 0\nclippy 0')).toBe('failed')
+    expect(says('pytest -q | tail -1; ruff check . | tail -1', `${F}\nAll checks passed!`)).toBe('failed')
+    expect(says('pytest -q | tail -1; pytest -q test_b.py | tail -1', `${F}\n${P}`)).toBe('failed')
+  })
+  test('nor does another tool of its kind, or a run beside it', () => {
+    expect(says('cargo test | tail -1; npm test | tail -1', 'test result: FAILED. 1 passed; 2 failed;\nTests  3 passed (3)')).toBe('failed')
+    expect(says('cargo fmt --check; echo fmt=$?; cargo clippy; echo clippy=$?', 'fmt=1\nclippy=0')).toBe('failed')
+    expect(says('cargo fmt --check | head -3; cargo clippy; echo clippy=$?', 'Diff in src/a.rs:1\nclippy=0')).toBe('unknown')
+    expect(says('npm test > a.log & npm test > b.log; wait; cat a.log b.log', 'Tests  1 failed (3)\nTests  3 passed (3)')).toBe('failed')
+  })
+  test('nor do a script that is shown, or a test about exit codes, show one', () => {
+    const run = 'cat run.sh; node --test | tail -9'
+    expect(says(run, 'cd "$1" || exit 1\nnode --test || exit 1\n# pass 3\n# fail 0')).toBe('passed')
+    expect(says(run, '  exit 1\nfi\n# pass 3\n# fail 0')).toBe('passed')
+    expect(says('node --test', '# Subtest: invalid names exit 2\nok 1 - invalid names exit 2\n# fail 0')).toBe('passed')
+    expect(says('npm test | tail -1; echo "exit ${PIPESTATUS[0]}"', 'done\nexit 1')).toBe('failed')
+    expect(says('npm test | tail -1', 'npm: exited with code 1\nexit code 1')).toBe('failed')
+    expect(says('npm test | tail -1', 'gate exit=1')).toBe('failed')
+    for (const shown of ['gui exit 1', 'PASS 54 FAIL 1', 'PASS=54 FAIL=1'])
+      expect([shown, says('cat gui.log; npm test | tail -1', `${shown}\n3 passed`)]).toEqual([shown, 'failed'])
+    expect(says('npm test | tail -1', 'PASS=54 FAIL=0')).toBe('unknown')
+  })
+  test('a broader run mends a part of it', () => {
+    for (const [passed, failed] of [
+      ['cargo test --lib cache', 'cargo test --lib cache::tests::a_corrupt'],
+      ['cargo test cache::', 'cargo test cache::tests::a_corrupt'],
+      ['python3 -m unittest test_a', 'python3 -m unittest test_a.Window.test_sorted'],
+      ['pytest tests', 'pytest tests/test_a.py::test_last'],
+    ] as const)
+      expect([passed, covers(passed, failed), covers(failed, passed)]).toEqual([passed, true, false])
+    expect(covers('pytest test_a', 'pytest test_ab.py')).toBe(false)
+  })
+  const PUT_BACK = 'git stash -q; npm test | tail -1; git stash pop -q'
+  test('leaves a step open, neither failed nor done', async ($, on) => {
+    const { icons } = await played($, on, [...RUN, START_1, EDIT, bash(PUT_BACK), DONE_1], { [PUT_BACK]: { text: '1 failed' } })
+    expect(icons).toEqual(['unchecked', 'todo'])
+  })
+  test('and does not mend one that failed before', async ($, on) => {
+    const { icons } = await played($, on, [...RUN, START_1, EDIT, bash('npm test'), bash(PUT_BACK), DONE_1], {
+      'npm test': { text: 'Exit code 1\n1 failed', isError: true },
+      [PUT_BACK]: { text: '1 failed' },
+    })
+    expect(icons).toEqual(['failed', 'todo'])
+  })
+})
+
 describe('a dry run in a tests folder is a check', () => {
   test('by its name', () => {
     for (const command of ['tests/dryrun.sh', 'bash tests/dry-run.sh login', 'python3 -I tests/cli/dry_run.py'])
