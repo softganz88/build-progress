@@ -241,6 +241,35 @@ const wordsOf = (part: string): string[] =>
 /** A written file whose name is not plain to see. */
 const UNNAMED = ''
 
+/** The whole path of a file named in a folder; as it is written where that is not plain to see. */
+const inFolder = (path: string, folder: string, root: string): string => {
+  const home = /^\/(home|Users)\/[^/]+/.exec(root)?.[0]
+  const named = home === undefined ? path : path.replace(/^~(?=\/|$)/, home)
+  if (named === '' || /^[~$]/.test(named) || !(named.startsWith('/') || folder.startsWith('/'))) return named.replace(/(?<=.)\/$/, '')
+  const names: string[] = []
+  for (const name of (named.startsWith('/') ? named : `${folder}/${named}`).split('/')) {
+    if (name === '..') names.pop()
+    else if (name !== '' && name !== '.') names.push(name)
+  }
+  return `/${names.join('/')}`
+}
+
+/** The folder that each part of a command runs in; "$" where that is not plain to see. */
+const foldersOf = (command: string, cwd: string, root: string): string[] => {
+  let folder = cwd
+  const outer: string[] = []
+  return shellParts(command).map(part => {
+    const code = part.replace(/"[^"]*"|'[^']*'/g, '')
+    for (const _ of code.matchAll(/\(/g)) outer.push(folder)
+    const here = folder
+    const to = /^[\s({]*cd\s+([^\s)]+)/.exec(unquoted(part))?.[1]
+    if (to !== undefined) folder = to === '-' || to.includes('$') ? '$' : inFolder(to, folder, root)
+    // What a bracket holds does not move the shell.
+    for (const _ of code.matchAll(/\)/g)) folder = outer.pop() ?? folder
+    return here
+  })
+}
+
 const STASH = 'stash(?!\\s+(pop|apply|list|show|drop))'
 const POP = 'stash\\s+(pop|apply)'
 const isGit = (part: string, verbs: string): boolean => new RegExp(`^git\\s+(-C\\s+\\S+\\s+)?(${verbs})\\b`).test(part)
@@ -249,9 +278,12 @@ const isCopy = (part: string): boolean => /^(cp|mv)\s/.test(part)
 /** The name of a copy kept for later. */
 const BACKUP = /\b(bak|orig|good|keep|saved?|backup)\b/i
 
+/** The command's parts with its scratch folders filled in, as its own lines name them, not a script in it. */
+const shellParts = (command: string): string[] => partsOf(withTmp(bare(command)))
+
 /** The command's parts, each without the bracket or keyword it stands behind. */
 const stepsOf = (command: string): string[] =>
-  partsOf(withTmp(command)).map(part => part.replace(/^[\s({]*((do|then|else)\s+)?/, ''))
+  shellParts(command).map(part => part.replace(/^[\s({]*((do|then|else)\s+)?/, ''))
 
 /** Whether a path is one of the project's own files, and not something built or a copy kept elsewhere. */
 const isOwnFile = (path: string): boolean => !isElsewhere(path) && !/(^|\/)(target|dist|build|node_modules)\//.test(path)
@@ -285,7 +317,8 @@ const isPutBack = (command: string, isCounted: (path: string) => boolean): boole
  */
 export type Move = { from: string; to: string; isKept?: boolean; gone?: string }
 
-const movesOf = (part: string, root: string): Move[] => {
+const movesOf = (part: string, folder: string, root: string): Move[] => {
+  const whole = (path: string) => inFolder(path, folder, root)
   if (isGit(part, 'commit')) return [{ from: '*', to: 'HEAD', isKept: true }]
   if (isGit(part, STASH)) return [{ from: '*', to: 'stash', isKept: true, gone: 'stash' }]
   if (isGit(part, POP)) return [{ from: 'stash', to: 'stash' }]
@@ -294,37 +327,44 @@ const movesOf = (part: string, root: string): Move[] => {
   // Any file may be another one after these.
   if (isGit(part, 'switch|reset|merge|pull|rebase|cherry-pick|revert')) return [{ from: UNNAMED, to: UNNAMED }]
   if (isGit(part, 'checkout|restore')) {
-    if (/\s-\w*b\b|\s--staged\b/.test(part)) return []
+    // `-p` asks about each change, so it may put back none.
+    if (/\s-\w*b\b|\s--staged\b|\s(-p|--patch)\b/.test(part)) return []
     // Without `--`, a name may be that of a branch or a commit.
     const [head = '', files] = unquoted(part).split(/\s--\s/)
     const words = files === undefined ? wordsOf(head).filter(word => !/^(git|checkout|restore|HEAD)$/.test(word)) : wordsOf(files)
     const isFromHead =
-      !/\s--source\b/.test(part) &&
-      (files === undefined ? words.every(word => /(\.\w+|\/|^\.)$/.test(word)) : /^(checkout|restore|HEAD)$/.test(wordsOf(head).at(-1) ?? ''))
-    return isFromHead ? words.map(word => ({ from: 'HEAD', to: word === '.' ? '*' : word })) : [{ from: UNNAMED, to: UNNAMED }]
+      !/\s(-s|--source)\b/.test(part) &&
+      (files === undefined ? isGit(part, 'restore') || words.every(word => /(\.\w+|\/|^\.)$/.test(word)) : /^(checkout|restore|HEAD)$/.test(wordsOf(head).at(-1) ?? ''))
+    return isFromHead ? words.map(word => ({ from: 'HEAD', to: word === '.' && (folder === root || !folder.startsWith('/')) ? '*' : whole(word) })) : [{ from: UNNAMED, to: UNNAMED }]
   }
   if (!isCopy(part)) return []
   const files = wordsOf(part).slice(1)
   const target = files.pop() ?? ''
   const isFolder = files.length > 1 || /(^|\/)\.{0,2}$/.test(target)
   return files.map(from => {
-    // `cp a.ts $S`: a name without an ending is a folder's.
-    const isInside = isFolder || (/\.\w+$/.test(from) && !/\.\w+$/.test(target))
-    const to = isInside ? `${target.replace(/\/$/, '')}/${from.split('/').pop()}` : target
-    return { from, to, isKept: isElsewhere(to, root) || BACKUP.test(to), gone: part.startsWith('mv') ? from : undefined }
+    // `cp a.ts $S`: a name without an ending is a folder's. `cp -r src/. $S` copies what is in it.
+    const isInside = !from.endsWith('/.') && (isFolder || (/\.\w+$/.test(from) && !/\.\w+$/.test(target)))
+    const to = isInside ? `${target.replace(/\/$/, '')}/${from.replace(/\/$/, '').split('/').pop()}` : target
+    return {
+      from: whole(from.replace(/\/\.$/, '')),
+      to: whole(to),
+      isKept: isElsewhere(whole(to), root) || BACKUP.test(to),
+      gone: part.startsWith('mv') ? whole(from) : undefined,
+    }
   })
 }
 
 /** The copies that a command makes before its last check, and after it. */
-export const movesIn = (command: string, root = '', isFailed = false): { before: Move[]; after: Move[] } => {
+export const movesIn = (command: string, root = '', cwd = root, isFailed = false): { before: Move[]; after: Move[] } => {
   const parts = stepsOf(command)
   const last = parts.findLastIndex(part => checkOf(part) !== null)
   // Git in a scratch folder, or in one that is not plain to see, is about another project.
   const isThere = (folder = '') => folder.includes('$') || isElsewhere(`${folder}/`, root)
-  const folders = parts.map(part => /^cd\s+(\S+)/.exec(unquoted(part))?.[1])
+  const folders = foldersOf(command, cwd, root)
   const moves = parts.map((part, i) => {
-    const folder = /^git\s+-C\s+(\S+)/.exec(unquoted(part))?.[1] ?? folders.slice(0, i).findLast(Boolean)
-    return part.startsWith('git') && isThere(folder) ? [] : movesOf(part, root)
+    const other = /^git\s+-C\s+(\S+)/.exec(unquoted(part))?.[1]
+    const folder = other === undefined ? (folders[i] ?? '') : inFolder(other, folders[i] ?? '', root)
+    return part.startsWith('git') && isThere(folder) ? [] : movesOf(part, folder, root)
   })
   const [before, after] = [moves.slice(0, Math.max(0, last)).flat(), moves.slice(last + 1).flat()]
   // Without a check, a commit has what the command wrote; a copy is mostly made before a change.
@@ -464,7 +504,7 @@ const PY_WRITES =
  * Whether a Python script writes to project files. Where the file it writes is not plain to see,
  * it may be any path that the script or its arguments name; with none, it counts as the project's.
  */
-const scriptFiles = ({ text, args = '', before = '' }: Script, root = ''): string[] => {
+const scriptFiles = ({ text, args = '', before = '' }: Script, root = '', cwd = ''): string[] => {
   const targets = [...text.matchAll(PY_WRITES)].map(([, opened, written]) => (opened ?? written ?? '').trim())
   if (targets.length === 0) return []
 
@@ -486,20 +526,26 @@ const scriptFiles = ({ text, args = '', before = '' }: Script, root = ''): strin
   const paths = known.some(path => path === undefined) ? named() : known.flatMap(path => path ?? [])
 
   const folder = [...before.matchAll(/(?:^|[\s;&(])cd\s+["']?([^\s"';&|]+)/g)].at(-1)?.[1] ?? ''
-  return paths.length === 0 ? [UNNAMED] : paths.filter(path => !isElsewhere(/^[/~$]/.test(path) ? path : `${folder}/${path}`, root))
+  if (paths.length === 0) return [UNNAMED]
+  const own = paths.filter(path => !isElsewhere(/^[/~$]/.test(path) ? path : `${folder}/${path}`, root))
+  return own.map(path => inFolder(path, foldersOf(`${before}; `, cwd, root).at(-1) ?? '', root))
 }
 
 export const scriptWrites = (script: Script, root = ''): boolean => scriptFiles(script, root).length > 0
 
-/** The project files that a shell command writes, as far as it names them. */
-export const filesWritten = (command: string, root = ''): string[] => [
-  ...(/\b(git\s+apply|patch\s+-p)\b/.test(bare(command)) ? [UNNAMED] : []),
-  ...bare(command).split(/&&|\|\||[;\n|]/).flatMap(sedFiles),
-  ...[...withTmp(bare(command)).matchAll(/(?:^|[^\d&>=-])>{1,2}\s*["']?([^\s"'&;|>]+)/g)].flatMap(([, target = '']) =>
-    isElsewhere(target, root) ? [] : target,
-  ),
-  ...scriptsIn(withTmp(command)).flatMap(script => scriptFiles(script, root)),
-]
+/** The project files that a shell command writes, as far as it names them; "new:" is before one that may be new. */
+export const filesWritten = (command: string, root = '', cwd = root): string[] => {
+  const folders = foldersOf(command, cwd, root)
+  return [
+    ...(/\b(git\s+apply|patch\s+-p)\b/.test(bare(command)) ? [UNNAMED] : []),
+    ...shellParts(command).flatMap((part, i) => {
+      const whole = (path: string) => inFolder(path, folders[i] ?? '', root)
+      const targets = [...part.matchAll(/(?:^|[^\d&>=-])(>{1,2})\s*["']?([^\s"'&;|>]+)/g)].filter(([, , target = '']) => !isElsewhere(target, root))
+      return [...sedFiles(part).map(whole), ...targets.map(([, arrow, target = '']) => (arrow === '>' ? 'new:' : '') + whole(target))]
+    }),
+    ...scriptsIn(withTmp(command)).flatMap(script => scriptFiles(script, root, cwd)),
+  ]
+}
 
 /** Whether a shell command writes to project files. */
 export const writesFiles = (command: string, root = ''): boolean => filesWritten(command, root).length > 0

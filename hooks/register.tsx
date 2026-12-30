@@ -201,6 +201,8 @@ export const register: Register = on => {
       const startedAt = await $.clock.now()
       await change($, b => settle(withDoing(b, doing), startedAt, true))
     }
+    // Where the command starts: it may move the shell itself.
+    const cwd = await $.session.cwd()
     const ran = await next(e)
     if (ran.deny !== undefined) return ran
 
@@ -222,11 +224,11 @@ export const register: Register = on => {
       let b = before
       const isCheck = isCheckCommand(command)
       const verdict = isCheck ? verdictOf(command, ran) : 'unknown'
-      const moves = isError && !isCheck ? null : movesIn(command, root, verdict === 'failed')
+      const moves = isError && !isCheck ? null : movesIn(command, root, cwd, verdict === 'failed')
       if (moves) b = withMoves(b, moves.before, now)
       if (isEdit) {
         const isNew = (ran.result as { type?: string } | undefined)?.type === 'create'
-        b = withWrites(withOpen(b, now), isFileEdit ? [isNew ? `new:${path}` : path] : filesWritten(command, root))
+        b = withWrites(withOpen(b, now), isFileEdit ? [isNew ? `new:${path}` : path] : filesWritten(command, root, cwd))
       }
       const formats = isError ? [] : formatsIn(command)
       if (formats.length > 0) b = withMended(b, formats)

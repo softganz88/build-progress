@@ -16,13 +16,14 @@ const pane = (bodyColumns = 46, placement: 'dock' | 'inline' | 'widget' = 'dock'
 const PLAN = 'mcp__ccd_turn__update_plan'
 
 /** Stands for the engine: files from `files`, tool answers from `answers`. */
-const engine = (on: On, files: Record<string, string> = {}, isIntroduced = true, root = '/p') => {
+const engine = (on: On, files: Record<string, string> = {}, isIntroduced = true, root = '/p', cwd = root) => {
   const clock = mock.clock(on, { now: 1_000_000 })
   const answers: Record<string, { text: string; isError?: true; takes?: number; result?: object }> = {}
   mock.store(on, isIntroduced ? { isIntroduced: true } : {})
   on('command.register', () => ({ value: { command: 'progress' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.root', () => ({ value: root }))
+  on('session.cwd', () => ({ value: cwd }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('fs.stat', (_, e) => {
     const text = files[e.path.slice(3)]
@@ -297,8 +298,8 @@ test('plays its three states, then switches to live; finished phases open on a p
 })
 
 /** Runs tool calls and gives the state of each step, from its icon. */
-const played = async ($: Parameters<typeof call>[0] & { session: any; ui: any }, on: On, calls: [string, object?][], answers = {}) => {
-  const its = engine(on)
+const played = async ($: Parameters<typeof call>[0] & { session: any; ui: any }, on: On, calls: [string, object?][], answers = {}, cwd = '/p') => {
+  const its = engine(on, {}, true, '/p', cwd)
   Object.assign(its.answers, answers)
   await $.session.start(START)
   const ui = await $.ui.mount({ ...pane(), surface: 'desktop' })
@@ -561,6 +562,8 @@ describe('a finished build shows as finished', () => {
     for (const files of ['src/a.ts', 'src/a.ts README.md', 'Makefile README.md', '"src/a.ts" README.md', "-e 's/c/d/' src/a.ts"])
       expect([files, writesFiles(`sed -i 's/a b/c/' ${files}`)]).toEqual([files, true])
     expect(writesFiles("grep -rl a src | xargs sed -i 's/a/b/'")).toBe(true)
+    // What a script calls W is not the shell's W.
+    expect(writesFiles("cat > $W/a.sh <<'E'\nW=/tmp/s\nE")).toBe(true)
   })
 })
 
@@ -859,6 +862,57 @@ describe('code broken in one command and put back in a later one', () => {
     const answers = { 'npm test': FAILS, 'git commit -qm x': DONE, 'git checkout .': DONE, undefined: { text: '', result: { type: 'create' } } }
     expect((await played($, on, runs, answers)).icons[0]).toBe('failed')
   })
+  // The files are changed, a check fails, and then the last command puts a whole folder back.
+  const withFolder = async ($: any, on: On, changes: ([string, object] | string)[], back: string, cwd = '/p') => {
+    const calls = ['git commit -qm x', ...changes, 'npm test', back].map(one => (typeof one === 'string' ? bash(one) : one))
+    return (await played($, on, [...RUN, START_1, ...calls, DONE_1], { 'npm test': FAILS }, cwd)).icons[0]
+  }
+  const edited = (path: string): [string, object] => ['Edit', { file_path: `/p/${path}` }]
+  const FOLDERS: [string, ([string, object] | string)[], string, string?][] = [
+    ['git checkout', [edited('src/a.ts'), edited('src/ui/b.ts')], 'git checkout -- src'],
+    ['git checkout without --', [edited('src/a.ts')], 'git checkout -q src/ 2>&1'],
+    ['git restore', [edited('docs/a.ts')], 'git restore docs'],
+    ['a change with sed', ["sed -i 's/1/2/' src/a.ts"], 'git checkout -- ./src'],
+    ['a change with sed in another folder', ["cd ui && sed -i 's/1/2/' src/a.ts"], 'git checkout -- ui/src'],
+    ['a change with Python', ["python3 - <<'E'\nopen('src/a.ts', 'w').write('2')\nE"], 'git checkout -- src'],
+    ['two folders', [edited('src/a.ts'), edited('src-tauri/src/b.rs')], 'git checkout -q -- src src-tauri/src'],
+    ['a folder in another one', [edited('src-tauri/src/b.rs')], 'cd src-tauri && git checkout -- src'],
+    ['the folder the shell is in', [edited('src-tauri/src/b.rs')], 'git checkout -- src', '/p/src-tauri'],
+    ['all of the folder the shell is in', [edited('src-tauri/src/b.rs')], 'git checkout .', '/p/src-tauri'],
+    ['after something ran in another one', [edited('src/a.ts')], '(cd src-tauri && ls); git checkout -- src'],
+    ['a copy of its files', ['cp -r src /tmp/s/src.good', edited('src/a.ts')], 'cp -r /tmp/s/src.good/. src/'],
+    ['a copy of it', ['cp -r src /tmp/s/', edited('src/a.ts')], 'cp -r /tmp/s/src .'],
+  ]
+  for (const [name, changes, back, cwd] of FOLDERS)
+    test(`a whole folder can be put back: ${name}`, async ($, on) => {
+      expect(await withFolder($, on, changes, back, cwd)).toBe('unchecked')
+    })
+  test('also when nothing was committed since the session began', async ($, on) => {
+    expect(await after($, on, [BREAK, DONE], ['npm test', FAILS], ['git checkout -- src', DONE])).toBe('unchecked')
+  })
+  test('but what failed before the change still does', async ($, on) => {
+    expect(await after($, on, ['npm test', FAILS], [BREAK, DONE], ['npm test', FAILS], ['git checkout -- src', DONE])).toBe('failed')
+  })
+  const OTHERS: typeof FOLDERS = [
+    ['another folder of the same name', [edited('src-tauri/src/b.rs')], 'git checkout -- src'],
+    ['the same, by the folder the shell is in', [edited('src/a.ts')], 'git checkout -- src', '/p/src-tauri'],
+    ['the same, by cd', [edited('src/a.ts')], 'cd src-tauri && git checkout -- src'],
+    ['the same, with sed', ["cd src-tauri && sed -i 's/1/2/' src/b.rs"], 'git checkout -- src'],
+    ['a name that only starts the same', [edited('src-tauri/b.rs')], 'git checkout -- src'],
+    ['only one of two folders', [edited('src/a.ts'), edited('docs/b.ts')], 'git checkout -- src'],
+    ['all of another folder', [edited('src/a.ts')], 'cd src-tauri && git checkout .'],
+    ['a new file, which git leaves', [edited('src/a.ts'), "cat > src/new.test.ts <<'E'\n1\nE"], 'git checkout -- src'],
+    ['the same, for all files', [edited('src/a.ts'), "cat > src/new.test.ts <<'E'\n1\nE"], 'git checkout .'],
+    ['a look at the changes only', [edited('src/a.ts')], 'git checkout -p -- src/a.ts </dev/null'],
+    ['another commit', [edited('src/a.ts')], 'git restore --source=HEAD~1 src'],
+    ['another commit, in short', [edited('src/a.ts')], 'git restore -s HEAD~1 src'],
+    ['what may be a branch', [edited('src/a.ts')], 'git checkout src'],
+    ['a copy of one file in it', ['cp src/a.ts /tmp/s/keep/', edited('src/a.ts'), edited('src/b.ts')], 'cp /tmp/s/keep/a.ts src/a.ts'],
+  ]
+  for (const [name, changes, back, cwd] of OTHERS)
+    test(`but that is not: ${name}`, async ($, on) => {
+      expect(await withFolder($, on, changes, back, cwd)).toBe('failed')
+    })
   test('can be the code without the changes, looked at with a stash', async ($, on) => {
     expect(await after($, on, ['git stash -q', DONE], ['npm test', FAILS], ['git stash pop -q', DONE])).toBe('unchecked')
   })

@@ -9,6 +9,8 @@ export const EMPTY: Board = {
   marks: {},
   looseAt: 0,
   passes: [],
+  // Until there is a commit, what git puts back is the code as the session found it.
+  saves: { HEAD: { from: '*', failing: [], failedAt: 0, edits: [] } },
   failing: [],
   failedAt: 0,
   failures: 0,
@@ -148,10 +150,13 @@ export const withFailure = (board: Board, command: string, failedTests: number, 
   }
 }
 
-/** Whether what was written is this file; "*" is all files that git had. */
+const isSame = (path: string, file: string): boolean =>
+  path !== '' && (path === file || path.endsWith(`/${file}`) || file.endsWith(`/${path}`))
+
+/** Whether what was written is this file, or was in this folder before; "*" is all files that git had. */
 const isFile = (written: string, file: string): boolean =>
-  file === '*' ? !/^(stash$|new:)/.test(written)
-  : written !== '' && (written === file || written.endsWith(`/${file}`) || file.endsWith(`/${written}`))
+  isSame(written.replace(/^new:/, ''), file) ||
+  (file === '*' ? !/^(stash$|new:)/.test(written) : file.startsWith('/') && written.startsWith(`${file}/`))
 
 const withSaves = (board: Board, change: (save: Save) => Save): Board => {
   const saves = Object.entries(board.saves ?? {}).map(([to, save]) => [to, change(save)] as const)
@@ -174,7 +179,7 @@ export const withMoves = (board: Board, moves: Move[], now: number): Board =>
   moves.reduce((b, { from, to, isKept, gone }) => {
     const save = b.saves?.[from]
     const countOf = (edits: string[]) => edits.filter(edit => isFile(edit, to)).length
-    const count = save && (save.from === '*' || isFile(save.from, to)) ? countOf(save.edits) : 0
+    const count = save && (save.from === '*' || isSame(save.from, to)) ? countOf(save.edits) : 0
     if (save && count > 0) {
       // A copy with the same changes to this file since is of the same file.
       const undone = withSaves(withWrites(b, [to]), each => {
