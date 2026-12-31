@@ -304,6 +304,13 @@ export const withActs = (board: Board, acts: Act[], failedTests: number, now: nu
       return withDoubt(back, notPassedOn(board, board.changedAt, b.failing.filter(check => !failing.includes(check))), at)
     }
     if (act.verdict === 'failed') priors.set(act.checked, { board: b, at })
+    if (act.failedOn) {
+      const head = b.saves?.HEAD
+      const left = act.failedOn === 'commit' ? [] : (head?.times ?? []).filter((_, i) => /^(new|made):/.test(head?.edits[i] ?? ''))
+      const changedAt = Math.max(head?.changedAt ?? 0, ...left)
+      // The commit or the new files may be why it failed, and they are still there.
+      return withDoubt(withOpen(b, at), notPassedOn(b, changedAt || undefined, checksIn(act.checked)), at)
+    }
     return (
       act.verdict === 'passed' ? withPass(b, act.checked, at)
       : act.verdict === 'failed' ? withFailure(b, act.checked, failedTests, at)

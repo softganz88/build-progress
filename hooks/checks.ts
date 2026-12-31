@@ -633,7 +633,12 @@ export const writesFiles = (command: string, root = ''): boolean => filesWritten
  * What a command does to the code, or shows about it: it writes files, copies or puts back one, or checks the code as it is then.
  * `undone` are checks on a change that is put back by now.
  */
-export type Act = { files: string[] } | Move | { checked: string; verdict: Verdict } | { undone: string }
+export type Act =
+  | { files: string[] }
+  | Move
+  // `failedOn`: it failed while the changes were in a stash, on the last commit alone or with the new files too.
+  | { checked: string; verdict: Verdict; failedOn?: 'commit' | 'new files' }
+  | { undone: string }
 
 /** Checks of a command with no change between them, and what had been changed then that is not yet put back. */
 type Group = { from: number; to: number; changed: Set<string>; isOnChange: boolean; goneAt?: number }
@@ -799,7 +804,9 @@ export const actsIn = (command: string, ran: Ran, run = command, root = '', cwd 
       const its = hasFailure && !isSeenPassed ? [failed, { at: group.goneAt ?? last, act: { undone: checked } }] : []
       return groups.length === 1 ? [{ at: last, act: { checked: run, verdict } }, ...its] : its
     }
-    if (groups.length === 1) return [{ at: last, act: { checked: run, verdict: shown } }]
+    const isStashed = shown === 'unknown' && whole === 'failed' && [...group.changed].at(-1) === 'stash'
+    const failedOn = parts.some(part => isGit(part, `${STASH}.*\\s(-\\w*[ua]\\w*|--include-untracked|--all)\\b`)) ? 'commit' : 'new files'
+    if (groups.length === 1) return [{ at: last, act: { checked: run, verdict: shown, ...(isStashed && { failedOn }) } }]
     const isTold = isKnown && own.every(code => code !== null)
     if (shown === 'unknown' && isTold) return [{ at: group.to, act: { checked, verdict: own.some(code => code !== 0) ? 'failed' : 'passed' } }]
     if (shown === 'unknown') return next ? [] : [{ at: last, act: { checked: run, verdict: shown } }]
