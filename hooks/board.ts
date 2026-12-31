@@ -298,7 +298,10 @@ const withHeadDoubt = (board: Board, checks: string[], isFailed: boolean, now: n
   const head = board.saves?.HEAD
   if (!head || head.edits.findLast(edit => !/^(new|made):/.test(edit)) !== 'stash') return board
   const others = (head.doubt ?? []).filter(({ command }) => !checks.some(check => covers(check, command)))
-  const doubt = isFailed ? [...(head.doubt ?? []), ...notPassedOn(board, head.changedAt, checks).map(command => ({ command, at: now }))] : others
+  // A pass with an edit in place says nothing of the commit alone: one before the first edit does, or one in the stash.
+  const [editedAt, stashedAt] = [head.edits.findIndex(edit => !/^(new|made):/.test(edit)), head.edits.lastIndexOf('stash')].map(i => head.times?.[i])
+  const failed = notPassedOn(board, stashedAt, notPassedOn(board, head.changedAt, checks, editedAt))
+  const doubt = isFailed ? [...(head.doubt ?? []), ...failed.map(command => ({ command, at: now }))] : others
   return { ...board, saves: { ...board.saves, HEAD: { ...head, doubt: doubt.slice(-20) } } }
 }
 

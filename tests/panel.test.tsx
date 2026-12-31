@@ -2184,6 +2184,34 @@ describe('a command counts in its own order', () => {
   test('what failed on the commit in one command with the stash is in doubt again too', async ($, on) => {
     expect(await after($, on, [COMMIT, EDIT_A, ON_STASH!, PASSES_NOW!, STASH_ALL!, LINT!])).toBe('unchecked')
   })
+  const APART: [string, string][] = [STASH_ALL!, FAILS_NOW!, POP_ALL!]
+  const ONLY_WITH_EDIT: [string, [string, string][]][] = [
+    ['a checkout of the file', [...APART, BACK_A!]],
+    ['a checkout of all', [...APART, ['git checkout -- .', '']]],
+    ['another stash', [...APART, STASH_ALL!]],
+    ['a checkout, after stash, check and pop in one command', [ON_STASH!, BACK_A!]],
+  ]
+  for (const [how, commands] of ONLY_WITH_EDIT) {
+    test(`a pass with an edit in place is none of the commit under it: ${how}`, async ($, on) => {
+      expect(await after($, on, [COMMIT, EDIT_A, PASSES_NOW!, ...commands, LINT!])).toBe('unchecked')
+    })
+    test(`and its check settles that: ${how}`, async ($, on) => {
+      expect(await after($, on, [COMMIT, EDIT_A, PASSES_NOW!, ...commands, LINT!, PASSES_NOW!])).toBe('done')
+    })
+    test(`but a pass from before the edit is: ${how}`, async ($, on) => {
+      expect(await after($, on, [COMMIT, PASSES_NOW!, EDIT_A, PASSES_NOW!, ...commands, LINT!])).toBe('done')
+    })
+    test(`and the code as the session found it asks for nothing: ${how}`, async ($, on) => {
+      expect(await after($, on, [EDIT_A, PASSES_NOW!, ...commands, LINT!])).toBe('done')
+    })
+  }
+  for (const [how, commands] of [['apart', APART], ['in one command', [ON_STASH!]]] as [string, [string, string][]][])
+    test(`a failure on the commit in a stash asks for nothing where the edit that passed is back: ${how}`, async ($, on) => {
+      expect(await after($, on, [COMMIT, EDIT_A, PASSES_NOW!, ...commands, LINT!])).toBe('done')
+    })
+  test('a pass on the commit in a stash settles a failure on it', async ($, on) => {
+    expect(await after($, on, [COMMIT, EDIT_A, PASSES_NOW!, STASH_ALL!, FAILS_NOW!, PASSES_NOW!, POP_ALL!, BACK_A!, LINT!])).toBe('done')
+  })
   test('a comment after a check does not make it another check', async ($, on) => {
     const [, , commands] = MAY_BE_BACK[0]!
     expect(await after($, on, [...commands, ['npm test # 6', '3 passed']])).toBe('done')
