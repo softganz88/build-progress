@@ -2106,6 +2106,31 @@ describe('a command counts in its own order', () => {
   test('a stash that leaves the code as the session found it asks for nothing', async ($, on) => {
     expect(await after($, on, [...MENDED, STASH_ALL!, LINT!])).toBe('done')
   })
+  test('a stash with the new files is seen after another command too', async ($, on) => {
+    expect(await after($, on, [NEW_P, EDIT_B, ['date; git stash -u -q; npm test | tail -1; git stash pop -q', '1 failed'], LINT!])).toBe('done')
+  })
+  const ON_EDIT = `git stash -q; ${EDIT_C[0]}; npm test | tail -1`
+  const AFTER_STASH: [string, string, [string, string][]][] = [
+    ['failed', 'another file is checked out', [[`${ON_EDIT}; git checkout -- src/a.ts`, '1 failed']]],
+    ['failed', 'the file in the stash is checked out', [[`${ON_EDIT}; git checkout -- src/b.ts`, '1 failed']]],
+    ['failed', 'nothing is checked out', [[ON_EDIT, '1 failed']]],
+    ['failed', 'the same file was edited before it', [[`${EDIT_C[0]}; ${ON_EDIT}; git checkout -- src/a.ts`, '1 failed']]],
+    ['failed', 'the checkout is apart', [[ON_EDIT, '1 failed'], ['git checkout -- src/a.ts', '']]],
+    ['failed', 'the stash is apart', [STASH_ALL!, [`${EDIT_C[0]}; npm test | tail -1; git checkout -- src/a.ts`, '1 failed']]],
+    ['done', 'the edit is checked out', [[`${ON_EDIT}; git checkout -- src/c.ts`, '1 failed']]],
+    ['done', 'the stash is back', [[`${ON_EDIT}; git stash pop -q`, '1 failed']]],
+  ]
+  for (const [icon, how, commands] of AFTER_STASH) {
+    test(`a failure on an edit after a stash leaves the step ${icon} when ${how}`, async ($, on) => {
+      expect(await after($, on, [EDIT_B, ...commands, LINT!])).toBe(icon)
+    })
+    test(`and its check settles it when ${how}`, async ($, on) => {
+      expect(await after($, on, [EDIT_B, ...commands, LINT!, PASSES_NOW!])).toBe('done')
+    })
+  }
+  test('a failure on an edit after a stash may come from the commit once the edit is checked out', async ($, on) => {
+    expect(await after($, on, [COMMIT, EDIT_B, [`${ON_EDIT}; git checkout -- src/c.ts`, '1 failed'], LINT!])).toBe('unchecked')
+  })
   test('a comment after a check does not make it another check', async ($, on) => {
     const [, , commands] = MAY_BE_BACK[0]!
     expect(await after($, on, [...commands, ['npm test # 6', '3 passed']])).toBe('done')

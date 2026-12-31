@@ -734,7 +734,8 @@ export const actsIn = (command: string, ran: Ran, run = command, root = '', cwd 
   const changed = new Set<string>()
   // The copies made here: of what, what had been changed then, and what since.
   const copies = new Map<string, { from: string; was: string[]; since: Set<string> }>()
-  const note = (file: string) => [changed, ...[...copies.values()].map(copy => copy.since)].forEach(each => each.add(file))
+  // The last change comes last, also when it is of a file changed before.
+  const note = (file: string) => [changed, ...[...copies.values()].map(copy => copy.since)].forEach(each => (each.delete(file), each.add(file)))
   let isNew = true
   for (const [i, part] of parts.entries()) {
     if (checkOf(part)) {
@@ -783,10 +784,12 @@ export const actsIn = (command: string, ran: Ran, run = command, root = '', cwd 
   }
   // Where all that changed is known, so is whether that is what was put back; but not what git puts back in a copy of the project.
   const folders = foldersOf(command, cwd, root)
+  // So is what a stash took, where it is not put back here and an edit made since is still there.
+  const isStashKnown = (group: Group) => !stepsOf(command).some(part => isGit(part, POP)) && [...group.changed].at(-1) !== 'stash'
   const isKnown =
     !stepsOf(command).some((part, i) => isGit(part, 'checkout|restore|reset') && isOutside(folders[i] ?? '', root)) &&
     !parts.some(part => /^\s*(python3?|perl|patch|git\s+(apply|show|revert|checkout\s+-p))\b/.test(part)) &&
-    groups.every(group => [...group.changed].every(file => /^((new|made):)?\//.test(file)))
+    groups.every(group => [...group.changed].every(file => /^((new|made):)?\//.test(file) || (file === 'stash' && isStashKnown(group))))
   const isGone = (group: Group) => group.goneAt !== undefined
   const [whole, codes] = [verdictOf(run, ran, false), printedExits(run, output)]
   // The last run may have mended what an earlier one shows.
@@ -805,7 +808,7 @@ export const actsIn = (command: string, ran: Ran, run = command, root = '', cwd 
       return groups.length === 1 ? [{ at: last, act: { checked: run, verdict } }, ...its] : its
     }
     const isStashed = shown === 'unknown' && whole === 'failed' && [...group.changed].at(-1) === 'stash'
-    const failedOn = parts.some(part => isGit(part, `${STASH}.*\\s(-\\w*[ua]\\w*|--include-untracked|--all)\\b`)) ? 'commit' : 'new files'
+    const failedOn = stepsOf(command).some(part => isGit(part, `${STASH}.*\\s(-\\w*[ua]\\w*|--include-untracked|--all)\\b`)) ? 'commit' : 'new files'
     if (groups.length === 1) return [{ at: last, act: { checked: run, verdict: shown, ...(isStashed && { failedOn }) } }]
     const isTold = isKnown && own.every(code => code !== null)
     if (shown === 'unknown' && isTold) return [{ at: group.to, act: { checked, verdict: own.some(code => code !== 0) ? 'failed' : 'passed' } }]
