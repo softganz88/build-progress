@@ -214,6 +214,17 @@ const notPassedOn = (board: Board, changedAt: number | undefined, checks: string
     ? []
     : checks.filter(check => !board.passes.some(p => !p.isPast && p.at > changedAt && p.at < then && p.command.split('; ').some(passed => covers(passed, check))))
 
+/** The checks that failed after the last commit or a new file, which a stash leaves, and passed since only with the edits that it takes. */
+const mendedInStash = (board: Board): string[] => {
+  const { changedAt = 0, edits = [], times = [] } = board.saves?.HEAD ?? {}
+  const isNew = (_: number, i: number) => /^(new|made):/.test(edits[i] ?? '')
+  const takenAt = Math.min(...times.filter((at, i) => !isNew(at, i)))
+  return (board.failed ?? []).flatMap(({ command, at }) => {
+    const madeAt = Math.max(...[changedAt, ...times.filter(isNew)].filter(made => made < at))
+    return madeAt > 0 && takenAt < Infinity ? notPassedOn(board, madeAt, [command], takenAt) : []
+  })
+}
+
 /**
  * Files were copied, put back or deleted. Once every change since a copy is undone, what fails is again
  * what failed then; the step stays open, as no check has seen the code since.
@@ -260,7 +271,9 @@ export const withMoves = (board: Board, moves: Move[], now: number): Board =>
       const known = withDoubt(back, [...new Set([...(doubtful ?? save.failing), ...unseen])], now)
       // Without a new file, such as a test made for one try, the code may be no other than a check passed on before.
       const isSeen = back.changedAt === undefined || back.passes.some(p => !p.isPast && p.at > (back.changedAt ?? 0))
-      return isDeleted && isSeen ? known : withOpen(known, now)
+      // A stash that is back brings the code that its checks had passed on.
+      const seen = from === 'stash' && isUndone ? { ...known, doubt: known.doubt?.filter(({ command }) => back.changedAt === undefined || notPassedOn(back, back.changedAt, [command]).length > 0) } : known
+      return isDeleted && isSeen ? seen : withOpen(seen, now)
     }
     if (!isKept) {
       const written = withWrites(isNotes(to) || /(^|\/)docs\/.*\.(png|jpe?g|gif|webp)$/.test(to) ? b : withOpen(b, now), [save && isOf ? `maybe:${to}` : to], now)
@@ -274,7 +287,7 @@ export const withMoves = (board: Board, moves: Move[], now: number): Board =>
     const head = b.saves?.HEAD
     // A stash leaves the last commit and the new files: other code than was checked, unless it is as the session found it.
     const isOther = to === 'stash' && head && (head.changedAt !== undefined || head.edits.some(edit => /^(new|made):/.test(edit)))
-    return isOther ? withOpen(withDoubt(without, head.failing, now), now) : without
+    return isOther ? withOpen(withDoubt(without, [...new Set([...head.failing, ...mendedInStash(b)])], now), now) : without
   }, board)
 
 /** What a command did and showed, in its order. */

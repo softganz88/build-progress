@@ -2083,6 +2083,29 @@ describe('a command counts in its own order', () => {
   test('a failure without the changes, as the session found the code, asks for nothing', async ($, on) => {
     expect(await after($, on, [EDIT_B, ON_STASH!, LINT!])).toBe('done')
   })
+  const EDIT_A: [string, string] = ["sed -i 's/1/2/' src/a.ts", '']
+  const [STASH_ALL, POP_ALL]: [string, string][] = [['git stash -q', ''], ['git stash pop -q', '']]
+  const MENDED: [string, string][] = [EDIT_C, FAILS_NOW!, EDIT_A, PASSES_NOW!]
+  for (const [what, left] of [['a commit', COMMIT], ['a new file', NEW_P]] as const) {
+    test(`a stash takes away what mended a failure that may come from ${what}`, async ($, on) => {
+      expect(await after($, on, [left, ...MENDED, STASH_ALL!, LINT!])).toBe('unchecked')
+    })
+    test(`and its check settles that with ${what}`, async ($, on) => {
+      expect(await after($, on, [left, ...MENDED, STASH_ALL!, LINT!, PASSES_NOW!])).toBe('done')
+    })
+    test(`but not when it had passed on ${what} before`, async ($, on) => {
+      expect(await after($, on, [left, PASSES_NOW!, ...MENDED, STASH_ALL!, LINT!])).toBe('done')
+    })
+    test(`nor once the stash is back, with ${what}`, async ($, on) => {
+      expect(await after($, on, [left, ...MENDED, STASH_ALL!, POP_ALL!, LINT!])).toBe('done')
+    })
+    test(`nor when it failed before ${what}`, async ($, on) => {
+      expect(await after($, on, [EDIT_B, FAILS_NOW!, EDIT_B, PASSES_NOW!, left, EDIT_C, STASH_ALL!, LINT!])).toBe('done')
+    })
+  }
+  test('a stash that leaves the code as the session found it asks for nothing', async ($, on) => {
+    expect(await after($, on, [...MENDED, STASH_ALL!, LINT!])).toBe('done')
+  })
   test('a comment after a check does not make it another check', async ($, on) => {
     const [, , commands] = MAY_BE_BACK[0]!
     expect(await after($, on, [...commands, ['npm test # 6', '3 passed']])).toBe('done')
