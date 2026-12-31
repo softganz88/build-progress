@@ -29,6 +29,14 @@ In the desktop app: click + next to the prompt box, then Plugins, Add marketplac
 
 The first time, the panel plays sample data. Press "Switch to live" in the panel, or type `/progress`. `/progress sample` plays the sample again.
 
+If the panel stays empty in a terminal session, Claude may have no task tools there. This is the default with Opus 5.6 in Claude Code 2.1.358. Turn them on when you start Claude:
+
+```
+CLAUDE_CODE_ENABLE_TODO_TOOLS=1 claude
+```
+
+A progress file works without them.
+
 A progress file can be a checklist:
 
 ```markdown
