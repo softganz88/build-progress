@@ -214,6 +214,10 @@ const notPassedOn = (board: Board, changedAt: number | undefined, checks: string
     ? []
     : checks.filter(check => !board.passes.some(p => !p.isPast && p.at > changedAt && p.at < then && p.command.split('; ').some(passed => covers(passed, check))))
 
+/** When the last commit was made, or the last of the new files that `isLeft` picks; undefined for the code as the session found it. */
+const newestAt = ({ changedAt = 0, edits, times = [] }: Save, isLeft: (at: number) => boolean): number | undefined =>
+  Math.max(changedAt, ...times.filter((at, i) => /^(new|made):/.test(edits[i] ?? '') && isLeft(at))) || undefined
+
 /** The checks that failed after the last commit or a new file, which a stash leaves, and passed since only with the edits that it takes. */
 const mendedInStash = (board: Board): string[] => {
   const { changedAt = 0, edits = [], times = [] } = board.saves?.HEAD ?? {}
@@ -225,12 +229,16 @@ const mendedInStash = (board: Board): string[] => {
   })
 }
 
+/** Whether a doubt is still one once a new file is deleted: not if it came from that file, or its check had passed on just what is left. */
+const isLeftIn = (board: Board, save: Save, left: Save) => ({ command, at }: { command: string; at: number }): boolean =>
+  at <= (save.times?.[0] ?? Infinity) || notPassedOn(board, newestAt(left, made => made < at), [command], save.times?.find((time, i) => !left.times?.includes(time) || !/^(new|made):/.test(save.edits[i] ?? ''))).length > 0
+
 /**
  * Files were copied, put back or deleted. Once every change since a copy is undone, what fails is again
  * what failed then; the step stays open, as no check has seen the code since.
  */
 export const withMoves = (board: Board, moves: Move[], now: number): Board =>
-  moves.reduce((b, { from, to, isKept, isDeleted, gone }) => {
+  moves.reduce((b, { from, to, isKept, isAll, isDeleted, gone }) => {
     const save = b.saves?.[isDeleted ? 'HEAD' : from]
     const changesOf = ({ edits, times }: Save) => edits.flatMap((edit, i) => (isFile(edit, to) ? (times?.[i] ?? 0) : []))
     const isOf = save && (isDeleted ? save.edits.find(edit => isFile(edit, to)) === `made:${to}` : save.from === '*' || isSame(save.from, to))
@@ -239,7 +247,9 @@ export const withMoves = (board: Board, moves: Move[], now: number): Board =>
       // A copy with the same changes to this file since is of the same file.
       const undone = withSaves(withWrites(b, [to], now), each => {
         const before = withEdits(each, (_, i) => i < each.edits.length - 1)
-        return String(changesOf(before)) === String(changes) ? withEdits(before, edit => !isFile(edit, to)) : each
+        if (String(changesOf(before)) !== String(changes)) return each
+        const left = withEdits(before, edit => !isFile(edit, to))
+        return isDeleted ? { ...left, doubt: left.doubt?.filter(isLeftIn(b, before, left)) } : left
       })
       const rest = undone.saves?.[isDeleted ? 'HEAD' : from]
       const then = save.times?.[save.edits.findIndex(edit => isFile(edit, to))] ?? now
@@ -257,6 +267,8 @@ export const withMoves = (board: Board, moves: Move[], now: number): Board =>
         passes: b.passes.map(pass => (pass.at < then ? pass : { ...pass, isPast: true })),
         ...((isUndone || still) && { failed: b.failed?.filter(failed => failed.at < then) }),
         ...(failedAt === 0 && { failures: 0, failedTests: 0 }),
+        // What was in doubt only because of the new file is not any more; another edit that is left may be why, but not one in a stash.
+        ...(isDeleted && rest && [undefined, 'stash'].includes(rest.edits.findLast(edit => !/^(new|made):/.test(edit))) && { doubt: b.doubt?.filter(({ command }) => !save.doubt?.some(doubt => doubt.command === command && !rest.doubt?.includes(doubt))) }),
       }
       // A file put back at first may not have changed: what failed before it surely did, failed on this code.
       const sureAt = save.times?.[save.edits.findIndex(edit => !edit.startsWith('maybe:'))] ?? now
@@ -269,7 +281,7 @@ export const withMoves = (board: Board, moves: Move[], now: number): Board =>
       const dropped = b.failing.filter(check => !failing.includes(check))
       const unseen = isUndone ? notPassedOn(b, save.changedAt, [...failedSince, ...dropped], then) : []
       // What was in doubt on this code is so again: a pass since was on other code.
-      const doubted = (save.doubt ?? []).map(({ command }) => command)
+      const doubted = ((rest ?? save).doubt ?? []).map(({ command }) => command)
       const again = isUndone ? doubted : notPassedOn(back, back.changedAt, doubted)
       const known = withDoubt(back, [...new Set([...(doubtful ?? save.failing), ...unseen, ...again])], now)
       // Without a new file, such as a test made for one try, the code may be no other than a check passed on before.
@@ -285,7 +297,7 @@ export const withMoves = (board: Board, moves: Move[], now: number): Board =>
       return save && isOf ? withDoubt({ ...written, saves: { ...written.saves, [from]: save } }, isAny ? save.failing : [], now) : written
     }
     const { [to]: _, ...saves } = b.saves ?? {}
-    const kept = { ...b, saves: { ...saves, [to]: { from, failing: b.failing, failedAt: b.failedAt, changedAt: b.changedAt, edits: [], times: [] } } }
+    const kept = { ...b, saves: { ...saves, [to]: { from, failing: b.failing, failedAt: b.failedAt, changedAt: b.changedAt, edits: [], times: [], ...(isAll && { isAll }) } } }
     const without = gone === undefined ? kept : withWrites(kept, [gone], now)
     const head = b.saves?.HEAD
     // A stash leaves the last commit and the new files: other code than was checked, unless it is as the session found it.
@@ -300,7 +312,9 @@ const withHeadDoubt = (board: Board, checks: string[], isFailed: boolean, now: n
   const others = (head.doubt ?? []).filter(({ command }) => !checks.some(check => covers(check, command)))
   // A pass with an edit in place says nothing of the commit alone: one before the first edit does, or one in the stash.
   const [editedAt, stashedAt] = [head.edits.findIndex(edit => !/^(new|made):/.test(edit)), head.edits.lastIndexOf('stash')].map(i => head.times?.[i])
-  const failed = notPassedOn(board, stashedAt, notPassedOn(board, head.changedAt, checks, editedAt))
+  // The new files that the stash leaves are in that code too.
+  const madeAt = newestAt(head, at => !board.saves?.stash?.isAll || at > (stashedAt ?? 0))
+  const failed = notPassedOn(board, stashedAt && Math.max(stashedAt, madeAt ?? 0), notPassedOn(board, madeAt, checks, editedAt))
   const doubt = isFailed ? [...(head.doubt ?? []), ...failed.map(command => ({ command, at: now }))] : others
   return { ...board, saves: { ...board.saves, HEAD: { ...head, doubt: doubt.slice(-20) } } }
 }

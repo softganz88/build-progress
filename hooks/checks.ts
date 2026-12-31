@@ -317,6 +317,7 @@ const foldersOf = (command: string, cwd: string, root: string): string[] => {
 }
 
 const STASH = 'stash(?!\\s+(pop|apply|list|show|drop))'
+const STASH_NEW = `${STASH}.*\\s(-\\w*[ua]\\w*|--include-untracked|--all)`
 const POP = 'stash\\s+(pop|apply)'
 const isGit = (part: string, verbs: string): boolean => new RegExp(`^git\\s+(-C\\s+\\S+\\s+)?(${verbs})\\b`).test(part)
 const isCopy = (part: string): boolean => /^(cp|mv)\s/.test(part)
@@ -361,14 +362,14 @@ const isPutBack = (command: string, isCounted: (path: string) => boolean): boole
 
 /**
  * A file copied, or all files, "*", to or from the last commit ("HEAD") or "stash".
- * `isKept` is a copy for later; `gone` is what is no longer there after it. A file that `isDeleted` has no `from`.
+ * `isKept` is a copy for later, `isAll` one that takes the new files too; `gone` is what is no longer there after it. A file that `isDeleted` has no `from`.
  */
-export type Move = { from: string; to: string; isKept?: boolean; isDeleted?: boolean; gone?: string }
+export type Move = { from: string; to: string; isKept?: boolean; isAll?: boolean; isDeleted?: boolean; gone?: string }
 
 const movesOf = (part: string, folder: string, root: string): Move[] => {
   const whole = (path: string) => inFolder(path, folder, root)
   if (isGit(part, 'commit')) return [{ from: '*', to: 'HEAD', isKept: true }]
-  if (isGit(part, STASH)) return [{ from: '*', to: 'stash', isKept: true, gone: 'stash' }]
+  if (isGit(part, STASH)) return [{ from: '*', to: 'stash', isKept: true, ...(isGit(part, STASH_NEW) && { isAll: true }), gone: 'stash' }]
   if (isGit(part, POP)) return [{ from: 'stash', to: 'stash' }]
   if (isGit(part, 'reset') && !/\s--hard\b/.test(part)) return []
   if (isGit(part, 'reset') && /^(reset|HEAD)$/.test(wordsOf(part).at(-1) ?? '')) return [{ from: 'HEAD', to: '*' }]
@@ -808,7 +809,7 @@ export const actsIn = (command: string, ran: Ran, run = command, root = '', cwd 
       return groups.length === 1 ? [{ at: last, act: { checked: run, verdict } }, ...its] : its
     }
     const isStashed = shown === 'unknown' && whole === 'failed' && [...group.changed].at(-1) === 'stash'
-    const failedOn = stepsOf(command).some(part => isGit(part, `${STASH}.*\\s(-\\w*[ua]\\w*|--include-untracked|--all)\\b`)) ? 'commit' : 'new files'
+    const failedOn = stepsOf(command).some(part => isGit(part, STASH_NEW)) ? 'commit' : 'new files'
     if (groups.length === 1) return [{ at: last, act: { checked: run, verdict: shown, ...(isStashed && { failedOn }) } }]
     const isTold = isKnown && own.every(code => code !== null)
     if (shown === 'unknown' && isTold) return [{ at: group.to, act: { checked, verdict: own.some(code => code !== 0) ? 'failed' : 'passed' } }]

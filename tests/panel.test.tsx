@@ -2212,6 +2212,65 @@ describe('a command counts in its own order', () => {
   test('a pass on the commit in a stash settles a failure on it', async ($, on) => {
     expect(await after($, on, [COMMIT, EDIT_A, PASSES_NOW!, STASH_ALL!, FAILS_NOW!, PASSES_NOW!, POP_ALL!, BACK_A!, LINT!])).toBe('done')
   })
+  const NEW_Q: [string, string] = ['echo 1 > src/q.ts', '']
+  for (const [how, commands] of ONLY_WITH_EDIT) {
+    test(`a pass with an edit in place is none of the new file alone: ${how}`, async ($, on) => {
+      expect(await after($, on, [NEW_P, EDIT_A, PASSES_NOW!, ...commands, LINT!])).toBe('unchecked')
+    })
+    test(`and its check settles that for the new file: ${how}`, async ($, on) => {
+      expect(await after($, on, [NEW_P, EDIT_A, PASSES_NOW!, ...commands, LINT!, PASSES_NOW!])).toBe('done')
+    })
+    test(`but a pass on the new file from before the edit is: ${how}`, async ($, on) => {
+      expect(await after($, on, [NEW_P, PASSES_NOW!, EDIT_A, PASSES_NOW!, ...commands, LINT!])).toBe('done')
+    })
+    test(`and one from before the new file is not: ${how}`, async ($, on) => {
+      expect(await after($, on, [COMMIT, PASSES_NOW!, NEW_P, EDIT_A, PASSES_NOW!, ...commands, LINT!])).toBe('unchecked')
+    })
+    test(`a new file that is deleted again asks for nothing: ${how}`, async ($, on) => {
+      expect(await after($, on, [NEW_P, EDIT_A, PASSES_NOW!, ...commands, RM_P!, LINT!])).toBe('done')
+    })
+    test(`nor on a commit that had passed: ${how}`, async ($, on) => {
+      expect(await after($, on, [COMMIT, PASSES_NOW!, NEW_P, EDIT_A, PASSES_NOW!, ...commands, RM_P!, LINT!])).toBe('done')
+    })
+    test(`but another new file that is left does: ${how}`, async ($, on) => {
+      expect(await after($, on, [NEW_P, NEW_Q, EDIT_A, PASSES_NOW!, ...commands, RM_P!, LINT!])).toBe('unchecked')
+    })
+  }
+  for (const [how, commands] of [['apart', APART], ['in one command', [ON_STASH!]]] as [string, [string, string][]][])
+    test(`a failure on the new file in a stash asks for nothing where the edit that passed is back: ${how}`, async ($, on) => {
+      expect(await after($, on, [NEW_P, EDIT_A, PASSES_NOW!, ...commands, LINT!])).toBe('done')
+    })
+  test('a pass on the new file in a stash settles a failure on it', async ($, on) => {
+    expect(await after($, on, [NEW_P, EDIT_A, PASSES_NOW!, STASH_ALL!, FAILS_NOW!, PASSES_NOW!, POP_ALL!, BACK_A!, LINT!])).toBe('done')
+  })
+  test('a pass from before a second new file is not one of both', async ($, on) => {
+    expect(await after($, on, [NEW_P, PASSES_NOW!, NEW_Q, EDIT_A, PASSES_NOW!, ...APART, BACK_A!, LINT!])).toBe('unchecked')
+  })
+  for (const [how, commands] of [['before the edit is put back', [...APART, RM_P!, BACK_A!]], ['in the stash', [STASH_ALL!, FAILS_NOW!, RM_P!, POP_ALL!, BACK_A!]]] as [string, [string, string][]][])
+    test(`a new file that is deleted asks for nothing: ${how}`, async ($, on) => {
+      expect(await after($, on, [NEW_P, EDIT_A, PASSES_NOW!, ...commands, LINT!])).toBe('done')
+    })
+  const STASH_NEW: [string, string] = ['git stash -u -q', '']
+  for (const [how, commands] of [
+    ['apart', [STASH_NEW, FAILS_NOW!, POP_ALL!, BACK_A!]],
+    ['in one command', [['git stash -u -q; npm test | tail -1; git stash pop -q', '1 failed'], BACK_A!]],
+  ] as [string, [string, string][]][])
+    test(`a stash that takes the new file says nothing of it: ${how}`, async ($, on) => {
+      expect(await after($, on, [NEW_P, EDIT_A, PASSES_NOW!, ...commands, LINT!])).toBe('done')
+    })
+  const COMMIT_B: [string, string] = ["sed -i 's/1/2/' src/b.ts; git commit -qam x", '']
+  for (const [how, away] of [['another stash', STASH_ALL!], ['a checkout', BACK_A!]] as [string, [string, string]][]) {
+    const DELETED_LATER = [EDIT_A, PASSES_NOW!, ...APART, NEW_P, away, RM_P!, LINT!]
+    test(`a pass with an edit in place is none of the commit once a later new file is deleted: ${how}`, async ($, on) => {
+      expect(await after($, on, [COMMIT_B, ...DELETED_LATER])).toBe('unchecked')
+    })
+    test(`and its check settles that after the new file: ${how}`, async ($, on) => {
+      expect(await after($, on, [COMMIT_B, ...DELETED_LATER, PASSES_NOW!])).toBe('done')
+    })
+    test(`but a pass on the commit before is one: ${how}`, async ($, on) => {
+      expect(await after($, on, [COMMIT_B, PASSES_NOW!, ...DELETED_LATER])).toBe('done')
+    })
+  }
   test('a comment after a check does not make it another check', async ($, on) => {
     const [, , commands] = MAY_BE_BACK[0]!
     expect(await after($, on, [...commands, ['npm test # 6', '3 passed']])).toBe('done')

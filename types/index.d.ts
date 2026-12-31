@@ -27,7 +27,7 @@ export type Mark = {
 }
 
 /** A copy of a file, or of all files, kept by a command: what was failing then, when its code was last changed, and what was written since, with when. */
-export type Save = { from: string; failing: string[]; failedAt: number; doubt?: Board['doubt']; changedAt?: number; edits: string[]; times?: number[] }
+export type Save = { from: string; failing: string[]; failedAt: number; doubt?: Board['doubt']; changedAt?: number; edits: string[]; times?: number[]; isAll?: boolean }
 
 export type Board = {
   tasks: Step[]
