@@ -186,7 +186,7 @@ const withSaves = (board: Board, change: (save: Save) => Save): Board => {
 /** Files were written: the code is no longer as it was in the copies. */
 export const withWrites = (board: Board, files: string[], now: number): Board =>
   files.length === 0 ? board : withSaves({ ...board, changedAt: now }, save => {
-    const then = save.edits.length > 0 ? save : { ...save, failing: board.failing, failedAt: board.failedAt }
+    const then = save.edits.length > 0 ? save : { ...save, failing: board.failing, failedAt: board.failedAt, doubt: board.doubt }
     // When an older edit was made may not be known: then it counts as made now.
     const times = save.times ?? save.edits.map(() => now)
     return { ...then, edits: [...save.edits, ...files], times: [...times, ...files.map(() => now)] }
@@ -268,7 +268,10 @@ export const withMoves = (board: Board, moves: Move[], now: number): Board =>
       // Code may be committed or copied without a check.
       const dropped = b.failing.filter(check => !failing.includes(check))
       const unseen = isUndone ? notPassedOn(b, save.changedAt, [...failedSince, ...dropped], then) : []
-      const known = withDoubt(back, [...new Set([...(doubtful ?? save.failing), ...unseen])], now)
+      // What was in doubt on this code is so again: a pass since was on other code.
+      const doubted = (save.doubt ?? []).map(({ command }) => command)
+      const again = isUndone ? doubted : notPassedOn(back, back.changedAt, doubted)
+      const known = withDoubt(back, [...new Set([...(doubtful ?? save.failing), ...unseen, ...again])], now)
       // Without a new file, such as a test made for one try, the code may be no other than a check passed on before.
       const isSeen = back.changedAt === undefined || back.passes.some(p => !p.isPast && p.at > (back.changedAt ?? 0))
       // A stash that is back brings the code that its checks had passed on.
@@ -287,8 +290,17 @@ export const withMoves = (board: Board, moves: Move[], now: number): Board =>
     const head = b.saves?.HEAD
     // A stash leaves the last commit and the new files: other code than was checked, unless it is as the session found it.
     const isOther = to === 'stash' && head && (head.changedAt !== undefined || head.edits.some(edit => /^(new|made):/.test(edit)))
-    return isOther ? withOpen(withDoubt(without, [...new Set([...head.failing, ...mendedInStash(b)])], now), now) : without
+    return isOther ? withOpen(withDoubt(without, [...new Set([...head.failing, ...mendedInStash(b), ...(head.doubt ?? []).map(({ command }) => command)])], now), now) : without
   }, board)
+
+/** While the changes are in a stash, what a check shows is about the last commit: that is kept with it. */
+const withHeadDoubt = (board: Board, checks: string[], isFailed: boolean, now: number): Board => {
+  const head = board.saves?.HEAD
+  if (!head || head.edits.findLast(edit => !/^(new|made):/.test(edit)) !== 'stash') return board
+  const others = (head.doubt ?? []).filter(({ command }) => !checks.some(check => covers(check, command)))
+  const doubt = isFailed ? [...(head.doubt ?? []), ...notPassedOn(board, head.changedAt, checks).map(command => ({ command, at: now }))] : others
+  return { ...board, saves: { ...board.saves, HEAD: { ...head, doubt: doubt.slice(-20) } } }
+}
 
 /** What a command did and showed, in its order. */
 export const withActs = (board: Board, acts: Act[], failedTests: number, now: number): Board => {
@@ -296,8 +308,10 @@ export const withActs = (board: Board, acts: Act[], failedTests: number, now: nu
   const priors = new Map<string, { board: Board; at: number }>()
   // What had failed on the code that was put back last.
   let restored: string[] = []
-  return acts.reduce((b, act, i) => {
+  return acts.reduce((before, act, i) => {
     const at = now + (i + 1) / 1000
+    const isShown = 'checked' in act && (act.verdict !== 'unknown' || act.failedOn !== undefined)
+    const b = isShown ? withHeadDoubt(before, checksIn(act.checked), act.verdict !== 'passed', at) : before
     if ('files' in act) return withWrites(withOpen(b, at), act.files, at)
     if ('to' in act) {
       const moved = withMoves(b, [act], at)

@@ -2131,6 +2131,59 @@ describe('a command counts in its own order', () => {
   test('a failure on an edit after a stash may come from the commit once the edit is checked out', async ($, on) => {
     expect(await after($, on, [COMMIT, EDIT_B, [`${ON_EDIT}; git checkout -- src/c.ts`, '1 failed'], LINT!])).toBe('unchecked')
   })
+  const [BACK_A, BACK_B, BACK_C, RM_P]: [string, string][] = [['git checkout -- src/a.ts', ''], ['git checkout -- src/b.ts', ''], ['git checkout -- src/c.ts', ''], ['rm src/p.ts', '']]
+  const DOUBTED: [string, [string, string][], [string, string][]][] = [
+    ['a new file is deleted', [COMMIT, NEW_P, FAILS_NOW!, RM_P!], [EDIT_A, PASSES_NOW!, BACK_A!]],
+    ['another file is put back', [COMMIT, EDIT_C, FAILS_NOW!, BACK_C!], [EDIT_A, PASSES_NOW!, BACK_A!]],
+    ['a stash is back', [EDIT_B, FAILS_NOW!, STASH_ALL!, PASSES_NOW!, BACK_B!, POP_ALL!], [STASH_ALL!, PASSES_NOW!, POP_ALL!]],
+  ]
+  for (const [how, doubted, away] of DOUBTED) {
+    test(`a doubt comes back with its code after a pass on other code: ${how}`, async ($, on) => {
+      expect(await after($, on, [...doubted, ...away, LINT!])).toBe('unchecked')
+    })
+    test(`and its check settles it: ${how}`, async ($, on) => {
+      expect(await after($, on, [...doubted, ...away, LINT!, PASSES_NOW!])).toBe('done')
+    })
+    test(`but not once it was settled on that code: ${how}`, async ($, on) => {
+      expect(await after($, on, [...doubted, PASSES_NOW!, ...away, LINT!])).toBe('done')
+    })
+  }
+  for (const [how, [commit, ...doubted], away] of DOUBTED.slice(0, 2)) {
+    test(`nor when the commit had passed before: ${how}`, async ($, on) => {
+      expect(await after($, on, [commit!, PASSES_NOW!, ...doubted, ...away, LINT!])).toBe('done')
+    })
+    test(`nor on the code as the session found it: ${how}`, async ($, on) => {
+      expect(await after($, on, [...doubted, ...away, LINT!])).toBe('done')
+    })
+  }
+  const DOUBTED_C: [string, string][] = [COMMIT, EDIT_C, FAILS_NOW!, BACK_C!, EDIT_A, PASSES_NOW!, EDIT_B]
+  test('a doubt comes back with its code also when another edit is left', async ($, on) => {
+    expect(await after($, on, [...DOUBTED_C, BACK_A!, LINT!])).toBe('unchecked')
+  })
+  test('but not when the check passed with that edit', async ($, on) => {
+    expect(await after($, on, [COMMIT, EDIT_C, FAILS_NOW!, BACK_C!, EDIT_B, PASSES_NOW!, EDIT_A, BACK_A!, LINT!])).toBe('done')
+  })
+  const SEEN_ON_COMMIT: [string, string][] = [EDIT_A, STASH_ALL!, FAILS_NOW!, POP_ALL!, PASSES_NOW!]
+  for (const [how, away] of [['a stash', STASH_ALL!], ['a checkout', ['git checkout -- .', '']]] as [string, [string, string]][]) {
+    test(`what failed on the commit in a stash is in doubt again after ${how}`, async ($, on) => {
+      expect(await after($, on, [COMMIT, ...SEEN_ON_COMMIT, away, LINT!])).toBe('unchecked')
+    })
+    test(`and its check settles it after ${how}`, async ($, on) => {
+      expect(await after($, on, [COMMIT, ...SEEN_ON_COMMIT, away, LINT!, PASSES_NOW!])).toBe('done')
+    })
+    test(`but not when it passed on the commit since, after ${how}`, async ($, on) => {
+      expect(await after($, on, [COMMIT, EDIT_A, STASH_ALL!, FAILS_NOW!, PASSES_NOW!, POP_ALL!, PASSES_NOW!, away, LINT!])).toBe('done')
+    })
+    test(`nor when it had passed on the commit before, after ${how}`, async ($, on) => {
+      expect(await after($, on, [COMMIT, PASSES_NOW!, ...SEEN_ON_COMMIT, away, LINT!])).toBe('done')
+    })
+    test(`nor on the code as the session found it, after ${how}`, async ($, on) => {
+      expect(await after($, on, [...SEEN_ON_COMMIT, away, LINT!])).toBe('done')
+    })
+  }
+  test('what failed on the commit in one command with the stash is in doubt again too', async ($, on) => {
+    expect(await after($, on, [COMMIT, EDIT_A, ON_STASH!, PASSES_NOW!, STASH_ALL!, LINT!])).toBe('unchecked')
+  })
   test('a comment after a check does not make it another check', async ($, on) => {
     const [, , commands] = MAY_BE_BACK[0]!
     expect(await after($, on, [...commands, ['npm test # 6', '3 passed']])).toBe('done')
