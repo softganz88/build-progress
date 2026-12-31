@@ -143,9 +143,13 @@ export const withMended = (board: Board, checks: string[]): Board => {
   return { ...board, failing, doubt, ...(failing.length === 0 && { failedAt: 0, failures: 0, failedTests: 0 }) }
 }
 
-/** These checks may fail again: only they can tell. */
-const withDoubt = (board: Board, checks: string[], now: number): Board => {
-  const doubtful = checks.filter(check => !board.failing.includes(check)).map(command => ({ command, at: now }))
+/** These checks may fail again: only they can tell. `failed` is what was seen to fail, and when. */
+const withDoubt = (board: Board, checks: string[], now: number, failed = board.failed ?? []): Board => {
+  const step = currentOf(board)
+  const began = step ? beganAt(board, step) : 0
+  // A failure from before the current step does not hold it back: it masks one that was seen in the step itself.
+  const isMasked = (check: string) => board.failedAt < began && failed.some(({ command, at }) => at >= began && covers(command, check))
+  const doubtful = checks.flatMap(command => (!board.failing.includes(command) ? { command, at: now } : isMasked(command) ? { command, at: now, isMasked: true } : []))
   return doubtful.length === 0 ? board : { ...board, doubt: [...(board.doubt ?? []).filter(({ command }) => !checks.includes(command)), ...doubtful].slice(-20) }
 }
 
@@ -283,7 +287,7 @@ export const withMoves = (board: Board, moves: Move[], now: number): Board =>
       // What was in doubt on this code is so again: a pass since was on other code.
       const doubted = ((rest ?? save).doubt ?? []).map(({ command }) => command)
       const again = isUndone ? doubted : notPassedOn(back, back.changedAt, doubted)
-      const known = withDoubt(back, [...new Set([...(doubtful ?? save.failing), ...unseen, ...again])], now)
+      const known = withDoubt(back, [...new Set([...(doubtful ?? save.failing), ...unseen, ...again])], now, [...(b.failed ?? []), ...(save.doubt ?? [])])
       // Without a new file, such as a test made for one try, the code may be no other than a check passed on before.
       const isSeen = back.changedAt === undefined || back.passes.some(p => !p.isPast && p.at > (back.changedAt ?? 0))
       // A stash that is back brings the code that its checks had passed on.
@@ -382,10 +386,12 @@ export const withEnded = (board: Board, id: string, verdict: Verdict, failedTest
 
 export const rowsOf = (board: Board): Row[] => {
   const current = currentOf(board)
+  // What a masked doubt alone holds back is not known to fail: the failure that is listed is from before it.
+  const unmasked = { ...board, doubt: board.doubt?.filter(({ isMasked }) => !isMasked) }
   return stepsOf(board).map(step => {
     const mark = board.marks[step.id] ?? {}
     const shown: Shown =
-      step.claim === 'done' ? (mark.doneAt !== undefined ? 'done' : board.failedAt > 0 ? 'failed' : 'unchecked')
+      step.claim === 'done' ? (mark.doneAt !== undefined ? 'done' : board.failedAt > 0 && !isChecked(unmasked, step, mark) ? 'failed' : 'unchecked')
       : step.claim === 'blocked' ? 'blocked'
       : step === current ? (board.failedAt > (mark.startedAt ?? Infinity) ? 'failed' : 'current')
       : step.claim === 'current' ? 'current'

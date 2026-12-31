@@ -2271,6 +2271,55 @@ describe('a command counts in its own order', () => {
       expect(await after($, on, [COMMIT_B, PASSES_NOW!, ...DELETED_LATER])).toBe('done')
     })
   }
+  /** The icon of the last of these steps. */
+  const lastOf = async ($: any, on: On, ...steps: [string, string][][]) => {
+    const answers: Record<string, { text: string }[]> = {}
+    for (const [command, text] of steps.flat()) answers[command] = [...(answers[command] ?? []), { text }]
+    const [made, did]: [string, object][][] = [
+      steps.map((_, i) => ['TaskCreate', { subject: `Step ${i + 1}` }]),
+      steps.flatMap((commands, i) => {
+        const to = (status: string): [string, object] => ['TaskUpdate', { taskId: String(i + 1), status }]
+        return [to('in_progress'), ...commands.map(([command]) => bash(command) as [string, object]), to('completed')]
+      }),
+    ]
+    return (await played($, on, [...made!, ...did!], answers)).icons.at(-1)
+  }
+  const ON_NEW_P: [string, string][] = [NEW_P, STASH_ALL!, FAILS_NOW!, POP_ALL!]
+  const ON_COMMIT_B: [string, string][] = [COMMIT_B, EDIT_A, STASH_ALL!, FAILS_NOW!, POP_ALL!, PASSES_NOW!, BACK_A!]
+  const FAILED_BEFORE: [string, string][] = [EDIT_C, FAILS_NOW!]
+  test('a failure from an earlier step does not hide one of this step', async ($, on) => {
+    expect(await lastOf($, on, FAILED_BEFORE, [...ON_NEW_P, LINT!])).toBe('unchecked')
+  })
+  test('nor one that comes back with the commit', async ($, on) => {
+    expect(await lastOf($, on, FAILED_BEFORE, [...ON_COMMIT_B, LINT!])).toBe('unchecked')
+  })
+  test('nor where the earlier one was put back', async ($, on) => {
+    expect(await lastOf($, on, [...FAILED_BEFORE, ['git reset -q --hard', '']], [...ON_COMMIT_B, LINT!])).toBe('unchecked')
+  })
+  test('nor one from two steps before', async ($, on) => {
+    expect(await lastOf($, on, FAILED_BEFORE, [EDIT_B, LINT!], [...ON_NEW_P, LINT!])).toBe('unchecked')
+  })
+  test('its check settles it, whatever failed before the step', async ($, on) => {
+    expect(await lastOf($, on, FAILED_BEFORE, [...ON_NEW_P, LINT!, PASSES_NOW!])).toBe('done')
+  })
+  test('without a failure before the step it is not known', async ($, on) => {
+    expect(await lastOf($, on, [EDIT_C, PASSES_NOW!], [...ON_NEW_P, LINT!])).toBe('unchecked')
+  })
+  test('what failed before the step does not hold back other work', async ($, on) => {
+    expect(await lastOf($, on, FAILED_BEFORE, [EDIT_A, LINT!])).toBe('done')
+  })
+  test('nor work that is put back again', async ($, on) => {
+    expect(await lastOf($, on, FAILED_BEFORE, [EDIT_A, BACK_A!, LINT!])).toBe('done')
+  })
+  test('nor a stash that is back again', async ($, on) => {
+    expect(await lastOf($, on, FAILED_BEFORE, [EDIT_A, STASH_ALL!, LINT!, POP_ALL!, LINT!])).toBe('done')
+  })
+  test('a step that was not checked still shows that a check fails', async ($, on) => {
+    expect(await lastOf($, on, FAILED_BEFORE, [EDIT_A])).toBe('failed')
+  })
+  test('a failure in the step itself still holds it back', async ($, on) => {
+    expect(await lastOf($, on, [EDIT_C, FAILS_NOW!, ...ON_NEW_P, LINT!])).toBe('failed')
+  })
   test('a comment after a check does not make it another check', async ($, on) => {
     const [, , commands] = MAY_BE_BACK[0]!
     expect(await after($, on, [...commands, ['npm test # 6', '3 passed']])).toBe('done')

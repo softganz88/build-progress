@@ -49,8 +49,8 @@ export type Board = {
   failed?: { command: string; at: number }[]
   /** The checks that failed and have not passed since. */
   failing: string[]
-  /** Checks that may fail again, as code they failed on may be back: a step needs these to pass, with when that was. */
-  doubt?: { command: string; at: number }[]
+  /** Checks that may fail again, as code they failed on may be back: a step needs these to pass, with when that was. `isMasked` where one from before the step is listed too. */
+  doubt?: { command: string; at: number; isMasked?: boolean }[]
   /** When the last check failed; 0 once none is failing. */
   failedAt: number
   /** Failed checks in a row on the current step. */
