@@ -255,7 +255,8 @@ export const withMoves = (board: Board, moves: Move[], now: number): Board =>
       const doubtful = isUndone && rest ? failingWith(b, failed, rest, sureAt) : rest && failingWith(b, [...new Set([...save.failing, ...failedOn])], rest, then)
       const failedSince = (b.failed ?? []).filter(({ at }) => at >= then).map(({ command }) => command)
       // Code may be committed or copied without a check.
-      const unseen = isUndone ? notPassedOn(b, save.changedAt, failedSince, then) : []
+      const dropped = b.failing.filter(check => !failing.includes(check))
+      const unseen = isUndone ? notPassedOn(b, save.changedAt, [...failedSince, ...dropped], then) : []
       const known = withDoubt(back, [...new Set([...(doubtful ?? save.failing), ...unseen])], now)
       // Without a new file, such as a test made for one try, the code may be no other than a check passed on before.
       const isSeen = back.changedAt === undefined || back.passes.some(p => !p.isPast && p.at > (back.changedAt ?? 0))

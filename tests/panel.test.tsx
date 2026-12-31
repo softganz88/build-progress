@@ -2027,6 +2027,28 @@ describe('a command counts in its own order', () => {
     test(`a stash leaves the step ${shown} ${where}`, async ($, on) => {
       expect(await after($, on, commands)).toBe(shown)
     })
+  const COMMIT: [string, string] = ["sed -i 's/1/2/' src/a.ts; git commit -qam x", '']
+  const EDIT_C: [string, string] = ["sed -i 's/1/2/' src/c.ts", '']
+  const EDIT_B: [string, string] = ["sed -i 's/1/2/' src/b.ts", '']
+  const [FAILS_NOW, LINT]: [string, string][] = [['npm test | tail -1', '1 failed'], ['npm run lint', '0 errors']]
+  const IN_STEPS: [string, [string, string][]][] = [
+    ['one file at a time', [EDIT_B, FAILS_NOW!, EDIT_C, ['git checkout -- src/b.ts', ''], ['git checkout -- src/c.ts', '']]],
+    ['a new file first', [['echo 1 > src/p.ts', ''], FAILS_NOW!, EDIT_C, ['rm src/p.ts', ''], ['git checkout -- src/c.ts', '']]],
+    ['all at once', [EDIT_B, FAILS_NOW!, EDIT_C, ['git checkout -- .', '']]],
+    ['one at a time, after both had failed', [EDIT_B, EDIT_C, FAILS_NOW!, ['git checkout -- src/b.ts', ''], ['git checkout -- src/c.ts', '']]],
+    ['only a new file', [['echo 1 > src/p.ts', ''], FAILS_NOW!, ['rm src/p.ts', '']]],
+  ]
+  for (const [how, commands] of IN_STEPS) {
+    test(`a failure may come from the commit when changes are put back: ${how}`, async ($, on) => {
+      expect(await after($, on, [COMMIT, ...commands, LINT!])).toBe('unchecked')
+    })
+    test(`and its check settles it: ${how}`, async ($, on) => {
+      expect(await after($, on, [COMMIT, ...commands, LINT!, ['npm test', '3 passed']])).toBe('done')
+    })
+    test(`but not when the commit had passed it: ${how}`, async ($, on) => {
+      expect(await after($, on, [COMMIT, ['npm test', '3 passed'], ...commands, LINT!])).toBe('done')
+    })
+  }
   test('a comment after a check does not make it another check', async ($, on) => {
     const [, , commands] = MAY_BE_BACK[0]!
     expect(await after($, on, [...commands, ['npm test # 6', '3 passed']])).toBe('done')
